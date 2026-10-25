@@ -1,0 +1,373 @@
+"""
+Facial Authentication Screen with Webcam Live Feed,
+Active Liveness Challenge Guidance, and PIN Fallback.
+"""
+from __future__ import annotations
+
+import time
+import cv2
+import numpy as np
+from typing import Optional, Callable
+
+from PySide6.QtWidgets import (
+    QWidget,
+    QVBoxLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QLineEdit,
+    QStackedWidget,
+    QFrame,
+    QProgressBar,
+    QMessageBox,
+)
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QImage, QPixmap, QPainter, QColor, QPen
+
+from auth.face_engine import FaceEngine
+from auth.liveness import LivenessChallengeEngine, ChallengeState, ChallengeType
+from auth.session import SessionManager
+from crypto.key_manager import KeyManager
+from database.repositories import BiometricRepository
+
+
+class AuthScreen(QWidget):
+    """
+    Biometric login widget with real-time video pipeline.
+    """
+    login_success = Signal(str)  # Emits authenticated username
+
+    def __init__(
+        self,
+        face_engine: FaceEngine,
+        key_manager: KeyManager,
+        session_manager: SessionManager,
+        bio_repo: BiometricRepository,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.face_engine = face_engine
+        self.key_manager = key_manager
+        self.session_manager = session_manager
+        self.bio_repo = bio_repo
+
+        self.liveness_engine = LivenessChallengeEngine(challenge_timeout_sec=12.0)
+        self.cap: Optional[cv2.VideoCapture] = None
+        self.camera_timer = QTimer(self)
+        self.camera_timer.timeout.connect(self._process_camera_frame)
+
+        self.lockout_timer = QTimer(self)
+        self.lockout_timer.timeout.connect(self._check_lockout_tick)
+
+        self._init_ui()
+
+    def _init_ui(self) -> None:
+        main_layout = QVBoxLayout(self)
+        main_layout.setAlignment(Qt.AlignCenter)
+        main_layout.setContentsMargins(40, 30, 40, 30)
+
+        # Container Card
+        card = QFrame()
+        card.setObjectName("authCard")
+        card.setFixedSize(560, 680)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(30, 25, 30, 25)
+        card_layout.setSpacing(14)
+
+        # Header Title
+        title = QLabel("MỞ KHÓA KHO DỮ LIỆU RIÊNG TƯ")
+        title.setObjectName("headerTitle")
+        title.setAlignment(Qt.AlignCenter)
+        card_layout.addWidget(title)
+
+        subtitle = QLabel("Xác thực khuôn mặt với kiểm tra người dùng thật (Liveness)")
+        subtitle.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        subtitle.setAlignment(Qt.AlignCenter)
+        card_layout.addWidget(subtitle)
+
+        # Stack: 0 = Face Auth, 1 = PIN Auth
+        self.stack = QStackedWidget()
+
+        # Page 0: Webcam View & Challenge
+        face_page = QWidget()
+        face_layout = QVBoxLayout(face_page)
+        face_layout.setContentsMargins(0, 0, 0, 0)
+        face_layout.setSpacing(10)
+
+        self.video_label = QLabel()
+        self.video_label.setObjectName("webcamView")
+        self.video_label.setFixedSize(500, 375)
+        self.video_label.setAlignment(Qt.AlignCenter)
+        self.video_label.setText("Đang khởi động Camera...")
+        face_layout.addWidget(self.video_label, alignment=Qt.AlignCenter)
+
+        # Challenge Instruction Banner
+        self.challenge_banner = QLabel("Khởi động nhận diện...")
+        self.challenge_banner.setStyleSheet(
+            "background-color: #1E293B; color: #38BDF8; font-weight: bold; font-size: 14px; "
+            "padding: 10px; border-radius: 8px; border: 1px solid #334155;"
+        )
+        self.challenge_banner.setAlignment(Qt.AlignCenter)
+        face_layout.addWidget(self.challenge_banner)
+
+        # Status & Progress
+        self.status_label = QLabel("Hướng khuôn mặt vào giữa khung hình")
+        self.status_label.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        self.status_label.setAlignment(Qt.AlignCenter)
+        face_layout.addWidget(self.status_label)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(4)
+        self.progress_bar.setStyleSheet(
+            "QProgressBar { background-color: #1E293B; border: none; border-radius: 2px; } "
+            "QProgressBar::chunk { background-color: #38BDF8; border-radius: 2px; }"
+        )
+        face_layout.addWidget(self.progress_bar)
+
+        btn_row = QHBoxLayout()
+        self.retry_btn = QPushButton("Thử lại Liveness")
+        self.retry_btn.clicked.connect(self._restart_liveness)
+        btn_row.addWidget(self.retry_btn)
+
+        self.switch_to_pin_btn = QPushButton("Dùng mã PIN dự phòng")
+        self.switch_to_pin_btn.clicked.connect(lambda: self._switch_to_page(1))
+        btn_row.addWidget(self.switch_to_pin_btn)
+        face_layout.addLayout(btn_row)
+
+        self.stack.addWidget(face_page)
+
+        # Page 1: PIN Fallback
+        pin_page = QWidget()
+        pin_layout = QVBoxLayout(pin_page)
+        pin_layout.setAlignment(Qt.AlignCenter)
+        pin_layout.setSpacing(16)
+
+        pin_icon = QLabel("🔐")
+        pin_icon.setStyleSheet("font-size: 48px;")
+        pin_icon.setAlignment(Qt.AlignCenter)
+        pin_layout.addWidget(pin_icon)
+
+        pin_desc = QLabel("Nhập mã Master PIN được thiết lập khi khởi tạo kho:")
+        pin_desc.setStyleSheet("color: #94A3B8; font-size: 13px;")
+        pin_desc.setAlignment(Qt.AlignCenter)
+        pin_layout.addWidget(pin_desc)
+
+        self.pin_input = QLineEdit()
+        self.pin_input.setEchoMode(QLineEdit.Password)
+        self.pin_input.setPlaceholderText("Nhập mã PIN dự phòng...")
+        self.pin_input.setFixedHeight(42)
+        self.pin_input.returnPressed.connect(self._handle_pin_submit)
+        pin_layout.addWidget(self.pin_input)
+
+        self.pin_status = QLabel("")
+        self.pin_status.setStyleSheet("color: #EF4444; font-size: 12px;")
+        self.pin_status.setAlignment(Qt.AlignCenter)
+        pin_layout.addWidget(self.pin_status)
+
+        pin_btn_row = QHBoxLayout()
+        self.submit_pin_btn = QPushButton("Mở khóa bằng PIN")
+        self.submit_pin_btn.setObjectName("primaryBtn")
+        self.submit_pin_btn.clicked.connect(self._handle_pin_submit)
+        pin_btn_row.addWidget(self.submit_pin_btn)
+
+        self.back_to_face_btn = QPushButton("Quay lại quét khuôn mặt")
+        self.back_to_face_btn.clicked.connect(lambda: self._switch_to_page(0))
+        pin_btn_row.addWidget(self.back_to_face_btn)
+        pin_layout.addLayout(pin_btn_row)
+
+        self.stack.addWidget(pin_page)
+        card_layout.addWidget(self.stack)
+
+        main_layout.addWidget(card, alignment=Qt.AlignCenter)
+
+    def start_camera(self) -> None:
+        """Starts webcam capture and liveness challenge loop."""
+        # Check lockout
+        is_locked, remaining = self.session_manager.is_locked_out()
+        if is_locked:
+            self._apply_lockout_ui(remaining)
+            return
+
+        if self.cap is None or not self.cap.isOpened():
+            self.cap = cv2.VideoCapture(0)
+
+        if not self.cap.isOpened():
+            self.video_label.setText("⚠️ Không thể mở Webcam.\nVui lòng sử dụng mã PIN dự phòng.")
+            self.challenge_banner.setText("Lỗi Webcam")
+            return
+
+        self._restart_liveness()
+        self.camera_timer.start(33)  # ~30 FPS
+
+    def stop_camera(self) -> None:
+        """Stops camera timer and releases hardware."""
+        self.camera_timer.stop()
+        if self.cap is not None and self.cap.isOpened():
+            self.cap.release()
+            self.cap = None
+
+    def _restart_liveness(self) -> None:
+        self.liveness_engine.reset(num_challenges=1)
+        self.challenge_banner.setText(self.liveness_engine.get_prompt_text())
+        self.status_label.setText("Hướng khuôn mặt vào giữa khung hình")
+        self.progress_bar.setValue(20)
+
+    def _switch_to_page(self, index: int) -> None:
+        self.stack.setCurrentIndex(index)
+        if index == 0:
+            self.start_camera()
+        else:
+            self.stop_camera()
+            self.pin_input.clear()
+            self.pin_status.setText("")
+            self.pin_input.setFocus()
+
+    def _process_camera_frame(self) -> None:
+        if self.cap is None or not self.cap.isOpened():
+            return
+
+        ret, frame = self.cap.read()
+        if not ret or frame is None:
+            return
+
+        # Flip horizontally for natural mirror effect
+        frame = cv2.flip(frame, 1)
+        h, w = frame.shape[:2]
+
+        # Detect face
+        face = self.face_engine.extract_largest_face(frame)
+
+        # Process liveness state
+        state, prompt = self.liveness_engine.process_frame(face)
+        self.challenge_banner.setText(prompt)
+
+        # Draw visual cues on frame
+        annotated_frame = frame.copy()
+        if face is not None:
+            bx, by, bw, bh = int(face[0]), int(face[1]), int(face[2]), int(face[3])
+            # Draw face box
+            color = (0, 255, 0) if state == ChallengeState.PASSED else (255, 200, 0)
+            cv2.rectangle(annotated_frame, (bx, by), (bx + bw, by + bh), color, 2)
+
+            # Draw landmarks
+            for i in range(5):
+                lx, ly = int(face[4 + i * 2]), int(face[5 + i * 2])
+                cv2.circle(annotated_frame, (lx, ly), 3, (0, 255, 255), -1)
+
+        # Render to QLabel
+        rgb_frame = cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB)
+        qimg = QImage(rgb_frame.data, w, h, 3 * w, QImage.Format_RGB888)
+        self.video_label.setPixmap(QPixmap.fromImage(qimg).scaled(
+            self.video_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+        ))
+
+        # Handle completion states
+        if state == ChallengeState.PASSED:
+            self.camera_timer.stop()
+            self.progress_bar.setValue(100)
+            self.status_label.setText("Liveness xác nhận thành công! Đang so khớp danh tính...")
+            self._verify_biometrics(frame, face)
+
+        elif state == ChallengeState.TIMED_OUT:
+            self.progress_bar.setValue(0)
+            self._handle_auth_failure("Hết thời gian thực hiện thử thách.")
+
+        elif state == ChallengeState.FAILED:
+            self.progress_bar.setValue(0)
+            self._handle_auth_failure("Thử thách liveness không đạt yêu cầu.")
+
+    def _verify_biometrics(self, frame: np.ndarray, face: np.ndarray) -> None:
+        """Extracts candidate embedding and compares with enrolled profiles."""
+        try:
+            # 1. Unlock Master Key via DPAPI to access bio_key and database
+            self.key_manager.unlock_with_dpapi()
+
+            # 2. Extract embedding from live frame
+            candidate_emb = self.face_engine.extract_embedding(frame, face)
+
+            # 3. Load enrolled profiles using bio_key
+            profiles = self.bio_repo.load_all_embeddings(self.key_manager.bio_key)
+            if not profiles:
+                # No enrolled profiles yet
+                self._handle_auth_failure("Chưa có hồ sơ khuôn mặt nào được đăng ký!")
+                return
+
+            # 4. Compare embeddings
+            matched, label, score = self.face_engine.match_against_enrolled(candidate_emb, profiles)
+
+            if matched and label:
+                self.session_manager.record_successful_login(label)
+                self.stop_camera()
+                self.login_success.emit(label)
+            else:
+                self._handle_auth_failure(f"Khuôn mặt không khớp với chủ kho! (Điểm tương đồng: {score:.2f})")
+
+        except Exception as e:
+            self._handle_auth_failure(f"Lỗi xác thực: {str(e)}")
+
+    def _handle_auth_failure(self, error_msg: str) -> None:
+        """Lock key manager, record failure, and enforce exponential lockout if needed."""
+        self.key_manager.lock()
+        triggered, duration = self.session_manager.record_failed_attempt()
+        if triggered:
+            self._apply_lockout_ui(duration)
+        else:
+            self.status_label.setText(f"⚠️ {error_msg}")
+            QTimer.singleShot(1500, self._restart_liveness)
+
+    def _apply_lockout_ui(self, duration_sec: int) -> None:
+        self.stop_camera()
+        self.challenge_banner.setText("TẠM KHÓA XÁC THỰC")
+        self.challenge_banner.setStyleSheet(
+            "background-color: #450A0A; color: #EF4444; font-weight: bold; font-size: 14px; "
+            "padding: 10px; border-radius: 8px; border: 1px solid #7F1D1D;"
+        )
+        self.status_label.setText(f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {duration_sec}s...")
+        self.retry_btn.setEnabled(False)
+        self.submit_pin_btn.setEnabled(False)
+        self.lockout_timer.start(1000)
+
+    def _check_lockout_tick(self) -> None:
+        is_locked, remaining = self.session_manager.is_locked_out()
+        if is_locked:
+            self.status_label.setText(f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {remaining}s...")
+        else:
+            self.lockout_timer.stop()
+            self.retry_btn.setEnabled(True)
+            self.submit_pin_btn.setEnabled(True)
+            self.challenge_banner.setStyleSheet(
+                "background-color: #1E293B; color: #38BDF8; font-weight: bold; font-size: 14px; "
+                "padding: 10px; border-radius: 8px; border: 1px solid #334155;"
+            )
+            self.status_label.setText("Đã hết thời gian chờ. Bạn có thể thử lại.")
+            self._restart_liveness()
+            self.start_camera()
+
+    def _handle_pin_submit(self) -> None:
+        entered_pin = self.pin_input.text().strip()
+        if not entered_pin:
+            self.pin_status.setText("Vui lòng nhập mã PIN.")
+            return
+
+        is_locked, remaining = self.session_manager.is_locked_out()
+        if is_locked:
+            self.pin_status.setText(f"Hệ thống đang bị tạm khóa. Chờ {remaining}s...")
+            return
+
+        try:
+            unlocked = self.key_manager.verify_and_unlock_with_pin(entered_pin)
+            if unlocked:
+                self.session_manager.record_successful_login("MasterPIN_User")
+                self.login_success.emit("MasterPIN_User")
+            else:
+                triggered, duration = self.session_manager.record_failed_attempt()
+                if triggered:
+                    self._apply_lockout_ui(duration)
+                else:
+                    self.pin_status.setText("Mã PIN không chính xác! Vui lòng thử lại.")
+        except Exception as e:
+            self.pin_status.setText(f"Lỗi mở khóa: {str(e)}")
+

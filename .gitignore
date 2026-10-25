@@ -1,0 +1,86 @@
+# ==============================================================================
+# PRIVATE VAULT - .gitignore
+# Cấu hình bỏ qua các tệp tạm, dữ liệu nhạy cảm, môi trường ảo và artifacts build
+# ==============================================================================
+
+# --- DỮ LIỆU KHO RIÊNG TƯ & KHÓA BẢO MẬT (TUYỆT ĐỐI KHÔNG ĐƯA LÊN GIT) ---
+vault_data/
+*.keys
+*.enc
+*.tmp
+*.tmp_dec
+*.tmp_enc
+pvlt_temp_*
+temp_playback/
+
+# --- CƠ SỞ DỮ LIỆU & LOGS ---
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+
+# --- PYTHON BYTECODE & CACHE ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+
+# --- MÔI TRƯỜNG ẢO (VIRTUAL ENVIRONMENTS) ---
+.venv/
+venv/
+ENV/
+env/
+env.bak/
+venv.bak/
+bin/
+include/
+lib/
+Lib/
+Scripts/
+
+# --- TESTING & COVERAGE ---
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+nosetests.xml
+coverage.xml
+*.cover
+
+# --- ĐÓNG GÓI & BUILD ARTIFACTS (PYINSTALLER / WHEEL) ---
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+*.manifest
+*.spec.bak
+
+# --- CẤU HÌNH IDE & TRÌNH SOẠN THẢO ---
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+*.swp
+*.swo
+*~
+
+# --- TỆP HỆ THỐNG WINDOWS & HỆ ĐIỀU HÀNH ---
+Thumbs.db
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# --- MÔ HÌNH AI NẶNG (TÙY CHỌN TỰ TẢI BẰNG SCRIPT) ---
+# Nếu muốn git repo nhẹ không chứa file nhị phân 37MB, bỏ comment 2 dòng dưới:
+# models/*.onnx
+# !models/.gitkeep
+

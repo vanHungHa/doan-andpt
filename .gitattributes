@@ -1,0 +1,25 @@
+# Auto detect text files and perform LF normalization on checkout
+* text=auto
+
+# Python source files
+*.py text eol=lf
+*.spec text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.qss text eol=lf
+*.json text eol=lf
+
+# Windows specific
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary files (do not touch line endings)
+*.onnx binary
+*.enc binary
+*.keys binary
+*.db binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+
