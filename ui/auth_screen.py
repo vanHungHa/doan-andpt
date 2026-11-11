@@ -51,7 +51,7 @@ class AuthScreen(QWidget):
         self.session_manager = session_manager
         self.bio_repo = bio_repo
 
-        self.liveness_engine = LivenessChallengeEngine(challenge_timeout_sec=12.0)
+        self.liveness_engine = LivenessChallengeEngine(challenge_timeout_sec=5.0)
         self.cap: Optional[cv2.VideoCapture] = None
         self.camera_timer = QTimer(self)
         self.camera_timer.timeout.connect(self._process_camera_frame)
@@ -160,7 +160,23 @@ class AuthScreen(QWidget):
         self.pin_input.setPlaceholderText("Nhập mã PIN dự phòng...")
         self.pin_input.setFixedHeight(42)
         self.pin_input.returnPressed.connect(self._handle_pin_submit)
-        pin_layout.addWidget(self.pin_input)
+
+        self.pin_toggle_btn = QPushButton("👁")
+        self.pin_toggle_btn.setFixedSize(42, 42)
+        self.pin_toggle_btn.setToolTip("Hiện / Ẩn mã PIN")
+        self.pin_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.pin_toggle_btn.setStyleSheet(
+            "QPushButton { background-color: #1E293B; border: 1px solid #334155; border-radius: 6px; font-size: 16px; }"
+            "QPushButton:hover { background-color: #334155; border-color: #38BDF8; }"
+        )
+        self.pin_toggle_btn.setCheckable(True)
+        self.pin_toggle_btn.toggled.connect(self._toggle_pin_visibility)
+
+        pin_input_row = QHBoxLayout()
+        pin_input_row.setSpacing(6)
+        pin_input_row.addWidget(self.pin_input)
+        pin_input_row.addWidget(self.pin_toggle_btn)
+        pin_layout.addLayout(pin_input_row)
 
         self.pin_status = QLabel("")
         self.pin_status.setStyleSheet("color: #EF4444; font-size: 12px;")
@@ -215,15 +231,40 @@ class AuthScreen(QWidget):
         self.status_label.setText("Hướng khuôn mặt vào giữa khung hình")
         self.progress_bar.setValue(20)
 
+    def _toggle_pin_visibility(self, visible: bool) -> None:
+        if visible:
+            self.pin_input.setEchoMode(QLineEdit.Normal)
+            self.pin_toggle_btn.setText("🔒")
+        else:
+            self.pin_input.setEchoMode(QLineEdit.Password)
+            self.pin_toggle_btn.setText("👁")
+
+    def reset_state(self) -> None:
+        """Reset auth screen state, switch to face page, clear inputs."""
+        self.pin_input.clear()
+        self.pin_status.setText("")
+        self._switch_to_page(0)
+
     def _switch_to_page(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
+        is_locked, remaining = self.session_manager.is_locked_out()
         if index == 0:
-            self.start_camera()
+            if not is_locked:
+                self.start_camera()
+            else:
+                self.status_label.setText(f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {remaining}s...")
         else:
             self.stop_camera()
             self.pin_input.clear()
-            self.pin_status.setText("")
-            self.pin_input.setFocus()
+            if is_locked:
+                self.pin_status.setText(f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {remaining}s...")
+                self.pin_input.setEnabled(False)
+                self.submit_pin_btn.setEnabled(False)
+            else:
+                self.pin_status.setText("")
+                self.pin_input.setEnabled(True)
+                self.submit_pin_btn.setEnabled(True)
+                self.pin_input.setFocus()
 
     def _process_camera_frame(self) -> None:
         if self.cap is None or not self.cap.isOpened():
@@ -237,20 +278,50 @@ class AuthScreen(QWidget):
         frame = cv2.flip(frame, 1)
         h, w = frame.shape[:2]
 
-        # Detect face
+        # Detect face & count faces
+        detected_faces = self.face_engine.detect_faces(frame)
+        num_faces = len(detected_faces) if detected_faces is not None else 0
         face = self.face_engine.extract_largest_face(frame)
 
         # Process liveness state
-        state, prompt = self.liveness_engine.process_frame(face)
+        state, prompt, telemetry = self.liveness_engine.process_frame(face, num_faces_detected=num_faces)
         self.challenge_banner.setText(prompt)
+        self.progress_bar.setValue(telemetry.get("progress_pct", 0))
+
+        # Dynamic visual banner styling for instant user feedback
+        if state in (ChallengeState.ACTION_DETECTED, ChallengeState.HOLDING_ACTION):
+            self.challenge_banner.setStyleSheet(
+                "background-color: #064E3B; color: #34D399; font-weight: bold; font-size: 14px; "
+                "padding: 10px; border-radius: 8px; border: 1px solid #059669;"
+            )
+        elif state == ChallengeState.PASSED:
+            self.challenge_banner.setStyleSheet(
+                "background-color: #064E3B; color: #10B981; font-weight: bold; font-size: 14px; "
+                "padding: 10px; border-radius: 8px; border: 1px solid #10B981;"
+            )
+        elif num_faces > 1:
+            self.challenge_banner.setStyleSheet(
+                "background-color: #450A0A; color: #F87171; font-weight: bold; font-size: 14px; "
+                "padding: 10px; border-radius: 8px; border: 1px solid #B91C1C;"
+            )
+        else:
+            self.challenge_banner.setStyleSheet(
+                "background-color: #1E293B; color: #38BDF8; font-weight: bold; font-size: 14px; "
+                "padding: 10px; border-radius: 8px; border: 1px solid #334155;"
+            )
 
         # Draw visual cues on frame
         annotated_frame = frame.copy()
         if face is not None:
             bx, by, bw, bh = int(face[0]), int(face[1]), int(face[2]), int(face[3])
-            # Draw face box
-            color = (0, 255, 0) if state == ChallengeState.PASSED else (255, 200, 0)
-            cv2.rectangle(annotated_frame, (bx, by), (bx + bw, by + bh), color, 2)
+            # Draw face box: green when action matched or passed, yellow/cyan during action
+            if state in (ChallengeState.PASSED, ChallengeState.ACTION_DETECTED):
+                box_color = (0, 255, 0)
+            elif num_faces > 1:
+                box_color = (0, 0, 255)
+            else:
+                box_color = (255, 200, 0)
+            cv2.rectangle(annotated_frame, (bx, by), (bx + bw, by + bh), box_color, 2)
 
             # Draw landmarks
             for i in range(5):
@@ -280,23 +351,35 @@ class AuthScreen(QWidget):
             self._handle_auth_failure("Thử thách liveness không đạt yêu cầu.")
 
     def _verify_biometrics(self, frame: np.ndarray, face: np.ndarray) -> None:
-        """Extracts candidate embedding and compares with enrolled profiles."""
+        """
+        Extracts candidate embedding, IMMEDIATELY encrypts it into an EncryptedBiometricToken,
+        and matches within the protected in-memory matching domain.
+        """
         try:
             # 1. Unlock Master Key via DPAPI to access bio_key and database
             self.key_manager.unlock_with_dpapi()
 
-            # 2. Extract embedding from live frame
-            candidate_emb = self.face_engine.extract_embedding(frame, face)
+            # 2. Ensure database is connected
+            if not self.bio_repo.db.is_connected:
+                self.bio_repo.db.connect(self.key_manager.db_key_hex)
 
-            # 3. Load enrolled profiles using bio_key
-            profiles = self.bio_repo.load_all_embeddings(self.key_manager.bio_key)
+            # 3. Extract and IMMEDIATELY ENCRYPT candidate embedding from camera frame
+            candidate_token = self.face_engine.extract_and_encrypt_embedding(
+                frame, face, self.key_manager.bio_key
+            )
+
+            # 4. Load enrolled profiles while KEEPING them in encrypted BLOB form
+            profiles = self.bio_repo.get_enrolled_encrypted_profiles()
             if not profiles:
-                # No enrolled profiles yet
                 self._handle_auth_failure("Chưa có hồ sơ khuôn mặt nào được đăng ký!")
                 return
 
-            # 4. Compare embeddings
-            matched, label, score = self.face_engine.match_against_enrolled(candidate_emb, profiles)
+            # 5. Compare embeddings strictly inside protected in-memory matching domain
+            matched, label, score = self.face_engine.match_encrypted_candidate(
+                candidate_token=candidate_token,
+                enrolled_profiles=profiles,
+                bio_key=self.key_manager.bio_key,
+            )
 
             if matched and label:
                 self.session_manager.record_successful_login(label)
@@ -309,8 +392,11 @@ class AuthScreen(QWidget):
             self._handle_auth_failure(f"Lỗi xác thực: {str(e)}")
 
     def _handle_auth_failure(self, error_msg: str) -> None:
-        """Lock key manager, record failure, and enforce exponential lockout if needed."""
+        """Lock key manager, close database, record failure, and enforce exponential lockout if needed."""
         self.key_manager.lock()
+        if self.bio_repo.db.is_connected:
+            self.bio_repo.db.close()
+
         triggered, duration = self.session_manager.record_failed_attempt()
         if triggered:
             self._apply_lockout_ui(duration)
@@ -325,26 +411,36 @@ class AuthScreen(QWidget):
             "background-color: #450A0A; color: #EF4444; font-weight: bold; font-size: 14px; "
             "padding: 10px; border-radius: 8px; border: 1px solid #7F1D1D;"
         )
-        self.status_label.setText(f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {duration_sec}s...")
+        msg = f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {duration_sec}s..."
+        self.status_label.setText(msg)
+        self.pin_status.setText(msg)
         self.retry_btn.setEnabled(False)
         self.submit_pin_btn.setEnabled(False)
+        self.pin_input.setEnabled(False)
         self.lockout_timer.start(1000)
 
     def _check_lockout_tick(self) -> None:
         is_locked, remaining = self.session_manager.is_locked_out()
         if is_locked:
-            self.status_label.setText(f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {remaining}s...")
+            msg = f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {remaining}s..."
+            self.status_label.setText(msg)
+            self.pin_status.setText(msg)
         else:
             self.lockout_timer.stop()
             self.retry_btn.setEnabled(True)
             self.submit_pin_btn.setEnabled(True)
+            self.pin_input.setEnabled(True)
+            self.pin_status.setText("")
             self.challenge_banner.setStyleSheet(
                 "background-color: #1E293B; color: #38BDF8; font-weight: bold; font-size: 14px; "
                 "padding: 10px; border-radius: 8px; border: 1px solid #334155;"
             )
             self.status_label.setText("Đã hết thời gian chờ. Bạn có thể thử lại.")
-            self._restart_liveness()
-            self.start_camera()
+            if self.stack.currentIndex() == 0:
+                self._restart_liveness()
+                self.start_camera()
+            else:
+                self.pin_input.setFocus()
 
     def _handle_pin_submit(self) -> None:
         entered_pin = self.pin_input.text().strip()
@@ -360,6 +456,11 @@ class AuthScreen(QWidget):
         try:
             unlocked = self.key_manager.verify_and_unlock_with_pin(entered_pin)
             if unlocked:
+                # Ensure database is connected
+                if not self.bio_repo.db.is_connected:
+                    self.bio_repo.db.connect(self.key_manager.db_key_hex)
+                self.pin_input.clear()
+                self.pin_status.setText("")
                 self.session_manager.record_successful_login("MasterPIN_User")
                 self.login_success.emit("MasterPIN_User")
             else:

@@ -1,13 +1,21 @@
 """
 Face Detection and Recognition Engine using OpenCV YuNet and SFace on CPU.
-Extracts 128-dimensional normalized embeddings and aligns facial landmarks.
+Includes Encrypted Biometric Token generation and Protected In-Memory Matching Scope.
 """
 from __future__ import annotations
 
 import os
+import time
+import uuid
+import hashlib
 from typing import Optional, Tuple, List, Dict, Any
+from dataclasses import dataclass
 import numpy as np
 import cv2
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.exceptions import InvalidTag
+
+from crypto.secure_memory import zero_memory
 
 
 class FaceEngineError(Exception):
@@ -15,12 +23,33 @@ class FaceEngineError(Exception):
     pass
 
 
+class BiometricTokenExpiredError(FaceEngineError):
+    """Raised when an encrypted biometric candidate token exceeds freshness lifetime."""
+    pass
+
+
+@dataclass
+class EncryptedBiometricToken:
+    """
+    Secure container for candidate biometric embedding.
+    Encrypted immediately after extraction at the camera pipeline,
+    preventing plaintext vector residency in memory or intermediate modules.
+    """
+    ciphertext: bytes
+    iv: bytes
+    tag: bytes
+    timestamp: float
+    token_id: str
+
+
 class FaceEngine:
     """
     Wrapper for OpenCV FaceDetectorYN (YuNet) and FaceRecognizerSF (SFace).
     Runs with high efficiency on modern multi-core CPUs.
+    Provides protected cryptographic handling of facial feature vectors.
     """
     SFACE_COSINE_THRESHOLD = 0.363  # Official OpenCV benchmark threshold for SFace
+    TOKEN_AAD = b"CANDIDATE_BIOMETRIC_TOKEN_V1"
 
     def __init__(
         self,
@@ -100,6 +129,48 @@ class FaceEngine:
         embedding = self._recognizer.feature(aligned_face)
         return embedding.astype(np.float32)
 
+    def extract_and_encrypt_embedding(
+        self,
+        frame: np.ndarray,
+        face: np.ndarray,
+        bio_key: bytes,
+    ) -> EncryptedBiometricToken:
+        """
+        Extracts 128-d candidate embedding from face crop and IMMEDIATELY encrypts
+        it into an EncryptedBiometricToken.
+        Overwrites intermediate plaintext buffers with zeros before returning.
+        """
+        if self._recognizer is None:
+            raise FaceEngineError("Recognizer model not loaded.")
+
+        aligned_face = self._recognizer.alignCrop(frame, face)
+        raw_emb = self._recognizer.feature(aligned_face).astype(np.float32)
+
+        # Convert to mutable byte buffer
+        emb_bytes = bytearray(raw_emb.tobytes())
+
+        # Wipe intermediate raw numpy array
+        raw_emb.fill(0.0)
+
+        # Encrypt with AES-256-GCM using bio_key
+        iv = os.urandom(12)
+        aesgcm = AESGCM(bio_key)
+        enc_payload = aesgcm.encrypt(iv, bytes(emb_bytes), self.TOKEN_AAD)
+
+        ciphertext = enc_payload[:-16]
+        tag = enc_payload[-16:]
+
+        # Wipe plaintext buffer
+        zero_memory(emb_bytes)
+
+        return EncryptedBiometricToken(
+            ciphertext=ciphertext,
+            iv=iv,
+            tag=tag,
+            timestamp=time.time(),
+            token_id=uuid.uuid4().hex,
+        )
+
     def compare_embeddings(
         self,
         candidate_emb: np.ndarray,
@@ -114,10 +185,88 @@ class FaceEngine:
         if reference_emb.ndim == 1:
             reference_emb = reference_emb.reshape(1, -1)
 
-        # Cosine similarity via SFace API or dot product of normalized vectors
         score = float(self._recognizer.match(candidate_emb, reference_emb, cv2.FaceRecognizerSF_FR_COSINE))
         is_match = score >= self.SFACE_COSINE_THRESHOLD
         return is_match, score
+
+    def match_encrypted_candidate(
+        self,
+        candidate_token: EncryptedBiometricToken,
+        enrolled_profiles: List[Dict[str, Any]],
+        bio_key: bytes,
+        max_token_age_sec: float = 30.0,
+    ) -> Tuple[bool, Optional[str], float]:
+        """
+        Protected in-memory matching domain.
+        Decrypts candidate and reference embeddings strictly inside a short-lived
+        controlled scope, evaluates cosine similarity against calibrated SFace threshold,
+        and securely wipes all decrypted vectors before returning.
+        """
+        # 1. Anti-replay check
+        if time.time() - candidate_token.timestamp > max_token_age_sec:
+            raise BiometricTokenExpiredError("Candidate biometric token has expired.")
+
+        aesgcm = AESGCM(bio_key)
+
+        # 2. Decrypt candidate embedding into temporary secure buffer
+        try:
+            cand_raw = bytearray(
+                aesgcm.decrypt(
+                    candidate_token.iv,
+                    candidate_token.ciphertext + candidate_token.tag,
+                    self.TOKEN_AAD,
+                )
+            )
+        except InvalidTag as e:
+            raise FaceEngineError("Candidate biometric token authentication failed (tampered data).") from e
+
+        cand_arr = np.frombuffer(cand_raw, dtype=np.float32).copy().reshape(1, 128)
+        # Immediate zero of raw byte buffer
+        zero_memory(cand_raw)
+
+        best_score = -1.0
+        best_label = None
+
+        try:
+            # 3. Controlled matching loop across enrolled profiles
+            for prof in enrolled_profiles:
+                enc_blob = prof.get("encrypted_embedding")
+                if not enc_blob or len(enc_blob) < 12 + 16:
+                    continue
+
+                iv = enc_blob[:12]
+                ct = enc_blob[12:]
+                expected_checksum = prof.get("embedding_checksum")
+
+                try:
+                    ref_raw = bytearray(aesgcm.decrypt(iv, ct, b"BIOMETRIC_PROFILE_V1"))
+                    if expected_checksum and hashlib.sha256(ref_raw).hexdigest() != expected_checksum:
+                        zero_memory(ref_raw)
+                        continue
+
+                    ref_arr = np.frombuffer(ref_raw, dtype=np.float32).copy().reshape(1, 128)
+                    zero_memory(ref_raw)
+
+                    # Cosine comparison
+                    score = float(self._recognizer.match(cand_arr, ref_arr, cv2.FaceRecognizerSF_FR_COSINE))
+
+                    # Immediate wipe of reference vector array
+                    ref_arr.fill(0.0)
+
+                    if score > best_score:
+                        best_score = score
+                        if score >= self.SFACE_COSINE_THRESHOLD:
+                            best_label = prof.get("label", "Unknown")
+
+                except Exception:
+                    continue
+
+        finally:
+            # 4. Guaranteed zeroing of candidate vector memory
+            cand_arr.fill(0.0)
+
+        is_match = best_label is not None and best_score >= self.SFACE_COSINE_THRESHOLD
+        return is_match, best_label, best_score
 
     def match_against_enrolled(
         self,
@@ -125,8 +274,7 @@ class FaceEngine:
         enrolled_profiles: List[Dict[str, Any]],
     ) -> Tuple[bool, Optional[str], float]:
         """
-        Matches candidate embedding against a list of enrolled profiles.
-        Returns (matched, label, best_score).
+        Legacy direct matching interface maintained for backward compatibility.
         """
         best_score = -1.0
         best_label = None
@@ -141,4 +289,3 @@ class FaceEngine:
 
         is_match = best_label is not None and best_score >= self.SFACE_COSINE_THRESHOLD
         return is_match, best_label, best_score
-

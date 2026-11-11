@@ -24,6 +24,7 @@ from PySide6.QtGui import QImage, QPixmap
 
 from auth.face_engine import FaceEngine
 from crypto.key_manager import KeyManager
+from crypto.secure_memory import zero_memory
 from database.db_manager import DBManager
 from database.repositories import BiometricRepository
 
@@ -99,13 +100,49 @@ class RegisterScreen(QWidget):
         self.pin_input.setEchoMode(QLineEdit.Password)
         self.pin_input.setPlaceholderText("Nhập mã Master PIN (tối thiểu 6 ký tự)...")
         self.pin_input.setFixedHeight(42)
-        pin_layout.addWidget(self.pin_input)
+
+        self.pin_toggle_btn = QPushButton("👁")
+        self.pin_toggle_btn.setFixedSize(42, 42)
+        self.pin_toggle_btn.setToolTip("Hiện / Ẩn mã PIN")
+        self.pin_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.pin_toggle_btn.setStyleSheet(
+            "QPushButton { background-color: #1E293B; border: 1px solid #334155; border-radius: 6px; font-size: 16px; }"
+            "QPushButton:hover { background-color: #334155; border-color: #38BDF8; }"
+        )
+        self.pin_toggle_btn.setCheckable(True)
+        self.pin_toggle_btn.toggled.connect(
+            lambda v: self._toggle_visibility(self.pin_input, self.pin_toggle_btn, v)
+        )
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(6)
+        row1.addWidget(self.pin_input)
+        row1.addWidget(self.pin_toggle_btn)
+        pin_layout.addLayout(row1)
 
         self.pin_confirm = QLineEdit()
         self.pin_confirm.setEchoMode(QLineEdit.Password)
         self.pin_confirm.setPlaceholderText("Nhập lại mã Master PIN để xác nhận...")
         self.pin_confirm.setFixedHeight(42)
-        pin_layout.addWidget(self.pin_confirm)
+
+        self.pin_confirm_toggle_btn = QPushButton("👁")
+        self.pin_confirm_toggle_btn.setFixedSize(42, 42)
+        self.pin_confirm_toggle_btn.setToolTip("Hiện / Ẩn mã PIN xác nhận")
+        self.pin_confirm_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.pin_confirm_toggle_btn.setStyleSheet(
+            "QPushButton { background-color: #1E293B; border: 1px solid #334155; border-radius: 6px; font-size: 16px; }"
+            "QPushButton:hover { background-color: #334155; border-color: #38BDF8; }"
+        )
+        self.pin_confirm_toggle_btn.setCheckable(True)
+        self.pin_confirm_toggle_btn.toggled.connect(
+            lambda v: self._toggle_visibility(self.pin_confirm, self.pin_confirm_toggle_btn, v)
+        )
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        row2.addWidget(self.pin_confirm)
+        row2.addWidget(self.pin_confirm_toggle_btn)
+        pin_layout.addLayout(row2)
 
         self.pin_error = QLabel("")
         self.pin_error.setStyleSheet("color: #EF4444; font-size: 12px;")
@@ -156,6 +193,14 @@ class RegisterScreen(QWidget):
 
         card_layout.addWidget(self.stack)
         main_layout.addWidget(card, alignment=Qt.AlignCenter)
+
+    def _toggle_visibility(self, line_edit: QLineEdit, btn: QPushButton, visible: bool) -> None:
+        if visible:
+            line_edit.setEchoMode(QLineEdit.Normal)
+            btn.setText("🔒")
+        else:
+            line_edit.setEchoMode(QLineEdit.Password)
+            btn.setText("👁")
 
     def _validate_and_proceed_to_face(self) -> None:
         p1 = self.pin_input.text().strip()
@@ -262,10 +307,14 @@ class RegisterScreen(QWidget):
             if not self.db_manager.is_connected:
                 self.db_manager.connect(self.key_manager.db_key_hex)
 
-            # 3. Encrypt and save biometric embedding
+            # 3. Encrypt and save biometric embedding, then wipe memory
             bio_repo = BiometricRepository(self.db_manager)
-            embedding_bytes = self._candidate_face_embedding.tobytes()
-            bio_repo.save_embedding("Chủ sở hữu", embedding_bytes, self.key_manager.bio_key)
+            raw_bytes = bytearray(self._candidate_face_embedding.tobytes())
+            self._candidate_face_embedding.fill(0.0)
+            self._candidate_face_embedding = None
+
+            bio_repo.save_embedding("Chủ sở hữu", bytes(raw_bytes), self.key_manager.bio_key)
+            zero_memory(raw_bytes)
 
             QMessageBox.information(
                 self,

@@ -70,7 +70,7 @@ class MainWindow(QMainWindow):
 
         self.key_manager = KeyManager(self.key_store_path)
         self.db_manager = DBManager(self.db_path)
-        self.session_manager = SessionManager(auto_lock_timeout_seconds=300)
+        self.session_manager = SessionManager(auto_lock_timeout_seconds=300, base_lockout_seconds=5)
         self.face_engine = FaceEngine()
         self.playback_manager = MediaPlaybackManager()
         self.vault_service = VaultService(self.vault_data_dir, self.key_manager, self.db_manager)
@@ -161,9 +161,9 @@ class MainWindow(QMainWindow):
         # 3. Wipe and lock cryptographic keys in memory
         self.key_manager.lock()
 
-        # 4. Route back to Auth Screen
+        # 4. Route back to Auth Screen and reset state
         self.stack.setCurrentWidget(self.auth_screen)
-        self.auth_screen.start_camera()
+        self.auth_screen.reset_state()
 
     def lock_vault(self) -> None:
         """Immediate lock trigger from user."""

@@ -14,6 +14,7 @@ from typing import Optional, Dict
 import win32crypt
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.keywrap import aes_key_wrap, aes_key_unwrap, InvalidUnwrap
 
 from crypto.secure_memory import zero_memory
@@ -32,9 +33,12 @@ class VaultLockedError(KeyManagerError):
 class KeyManager:
     """
     Manages the Master Key (MK), Key Encryption Key (KEK), Database Key,
-    and Biometric Key lifecycle with DPAPI wrapping and memory zeroing.
+    and Biometric Key lifecycle with Dual-Slot protection (DPAPI + Fallback PIN)
+    and secure memory zeroing.
     """
-    KEY_FILE_MAGIC = b"PVLTKEY\x01"
+    KEY_FILE_MAGIC_V1 = b"PVLTKEY\x01"
+    KEY_FILE_MAGIC_V2 = b"PVLTKEY\x02"
+    KEY_FILE_MAGIC = KEY_FILE_MAGIC_V2
 
     def __init__(self, key_store_path: str):
         self.key_store_path = key_store_path
@@ -72,28 +76,19 @@ class KeyManager:
 
     def initialize_vault(self, master_pin: str) -> None:
         """
-        Creates a new 256-bit Master Key, wraps it with DPAPI,
-        and saves it to the key store.
+        Creates a new 256-bit Master Key, wraps it with DPAPI (Slot 1)
+        and PBKDF2/AES-256-GCM (Slot 2 for PIN recovery), saving the
+        Dual-Slot envelope into the key store file.
         """
         if self.is_initialized():
             raise KeyManagerError("Vault keys already initialized.")
 
         # 1. Generate 32 bytes (256 bits) secure Master Key
         mk = os.urandom(32)
-        
-        # 2. Derive PIN salt and hash for fallback verification
-        pin_salt = os.urandom(16)
-        pin_hash = self.hash_pin(master_pin, pin_salt)
 
-        # 3. Create envelope: [MK (32B)] + [PIN Salt (16B)] + [PIN Hash (32B)]
-        # Plus an HMAC tag of MK using PIN hash to verify integrity
-        mk_tag = hmac.new(pin_hash, mk, hashlib.sha256).digest()
-        payload = mk + pin_salt + pin_hash + mk_tag
-
-        # 4. Wrap with Windows DPAPI (CryptProtectData)
-        # Using machine/user bound DPAPI
+        # 2. Slot 1: Wrap MK with Windows DPAPI
         dpapi_blob = win32crypt.CryptProtectData(
-            payload,
+            mk,
             "PrivateVaultMasterKey",
             None,  # optional entropy
             None,
@@ -101,12 +96,30 @@ class KeyManager:
             0      # CRYPTPROTECT_UI_FORBIDDEN = 0x1 (optional, default 0)
         )
 
+        # 3. Slot 2: Wrap MK with Master PIN using PBKDF2-HMAC-SHA256 & AES-256-GCM
+        pin_salt = os.urandom(16)
+        pin_kek = self.hash_pin(master_pin, pin_salt)
+        pin_iv = os.urandom(12)
+        aesgcm = AESGCM(pin_kek)
+        pin_enc_mk = aesgcm.encrypt(pin_iv, mk, b"PVLT_PIN_V2")
+        pin_verifier = hmac.new(pin_kek, b"PVLT_PIN_VERIFIER", hashlib.sha256).digest()
+
+        # 4. Construct V2 Dual-Slot binary payload
+        payload = (
+            self.KEY_FILE_MAGIC_V2
+            + struct.pack(">I", len(dpapi_blob))
+            + dpapi_blob
+            + pin_salt
+            + pin_iv
+            + struct.pack(">I", len(pin_enc_mk))
+            + pin_enc_mk
+            + pin_verifier
+        )
+
         # 5. Atomic write to key store file
         temp_path = f"{self.key_store_path}.tmp"
         with open(temp_path, "wb") as f:
-            f.write(self.KEY_FILE_MAGIC)
-            f.write(struct.pack(">I", len(dpapi_blob)))
-            f.write(dpapi_blob)
+            f.write(payload)
 
         if os.path.exists(self.key_store_path):
             os.remove(self.key_store_path)
@@ -118,38 +131,40 @@ class KeyManager:
     def unlock_with_dpapi(self) -> bool:
         """
         Unlocks the vault using DPAPI (called after successful facial biometric verification).
+        Supports both V1 and V2 key stores.
         """
         if not self.is_initialized():
             raise KeyManagerError("Vault is not initialized.")
 
         try:
             with open(self.key_store_path, "rb") as f:
-                magic = f.read(len(self.KEY_FILE_MAGIC))
-                if magic != self.KEY_FILE_MAGIC:
+                magic = f.read(len(self.KEY_FILE_MAGIC_V2))
+                if magic == self.KEY_FILE_MAGIC_V2:
+                    blob_len = struct.unpack(">I", f.read(4))[0]
+                    dpapi_blob = f.read(blob_len)
+                    _, decrypted_mk = win32crypt.CryptUnprotectData(
+                        dpapi_blob, None, None, None, 0
+                    )
+                    if len(decrypted_mk) != 32:
+                        raise KeyManagerError("Corrupted DPAPI Master Key payload.")
+                    mk = decrypted_mk
+
+                elif magic == self.KEY_FILE_MAGIC_V1:
+                    blob_len = struct.unpack(">I", f.read(4))[0]
+                    dpapi_blob = f.read(blob_len)
+                    _, decrypted_payload = win32crypt.CryptUnprotectData(
+                        dpapi_blob, None, None, None, 0
+                    )
+                    if len(decrypted_payload) < 112:
+                        raise KeyManagerError("Corrupted V1 DPAPI decrypted payload.")
+                    mk = decrypted_payload[0:32]
+                    pin_hash = decrypted_payload[48:80]
+                    mk_tag = decrypted_payload[80:112]
+                    expected_tag = hmac.new(pin_hash, mk, hashlib.sha256).digest()
+                    if not hmac.compare_digest(mk_tag, expected_tag):
+                        raise KeyManagerError("Master key integrity check failed.")
+                else:
                     raise KeyManagerError("Invalid or corrupted key store file header.")
-                blob_len = struct.unpack(">I", f.read(4))[0]
-                dpapi_blob = f.read(blob_len)
-
-            # Unprotect via Windows DPAPI
-            description, decrypted_payload = win32crypt.CryptUnprotectData(
-                dpapi_blob, None, None, None, 0
-            )
-
-            # Decrypted payload layout:
-            # [0:32] MK
-            # [32:48] PIN Salt
-            # [48:80] PIN Hash
-            # [80:112] MK Tag
-            if len(decrypted_payload) < 112:
-                raise KeyManagerError("Corrupted DPAPI decrypted payload.")
-
-            mk = decrypted_payload[0:32]
-            pin_hash = decrypted_payload[48:80]
-            mk_tag = decrypted_payload[80:112]
-
-            expected_tag = hmac.new(pin_hash, mk, hashlib.sha256).digest()
-            if not hmac.compare_digest(mk_tag, expected_tag):
-                raise KeyManagerError("Master key integrity check failed.")
 
             self._load_keys(mk)
             return True
@@ -160,41 +175,113 @@ class KeyManager:
     def verify_and_unlock_with_pin(self, entered_pin: str) -> bool:
         """
         Emergency fallback unlock using Master PIN.
+        Supports both V1 (via DPAPI unwrap) and V2 (fully independent AES-256-GCM unwrap).
+        Automatically upgrades V1 stores to V2 upon successful PIN verification.
         """
         if not self.is_initialized():
             raise KeyManagerError("Vault is not initialized.")
 
         try:
             with open(self.key_store_path, "rb") as f:
-                magic = f.read(len(self.KEY_FILE_MAGIC))
-                if magic != self.KEY_FILE_MAGIC:
-                    raise KeyManagerError("Invalid or corrupted key store file header.")
-                blob_len = struct.unpack(">I", f.read(4))[0]
-                dpapi_blob = f.read(blob_len)
+                magic = f.read(8)
 
-            _, decrypted_payload = win32crypt.CryptUnprotectData(
-                dpapi_blob, None, None, None, 0
-            )
+            if magic == self.KEY_FILE_MAGIC_V2:
+                with open(self.key_store_path, "rb") as f:
+                    f.seek(8)
+                    blob_len = struct.unpack(">I", f.read(4))[0]
+                    f.seek(blob_len, os.SEEK_CUR)  # Skip DPAPI blob, PIN does not require DPAPI!
+                    pin_salt = f.read(16)
+                    pin_iv = f.read(12)
+                    enc_len = struct.unpack(">I", f.read(4))[0]
+                    pin_enc_mk = f.read(enc_len)
+                    pin_verifier = f.read(32)
 
-            mk = decrypted_payload[0:32]
-            pin_salt = decrypted_payload[32:48]
-            stored_pin_hash = decrypted_payload[48:80]
-            mk_tag = decrypted_payload[80:112]
+                pin_kek = self.hash_pin(entered_pin, pin_salt)
+                expected_verifier = hmac.new(pin_kek, b"PVLT_PIN_VERIFIER", hashlib.sha256).digest()
+                if not hmac.compare_digest(pin_verifier, expected_verifier):
+                    return False
 
-            computed_hash = self.hash_pin(entered_pin, pin_salt)
-            if not hmac.compare_digest(stored_pin_hash, computed_hash):
-                return False
+                aesgcm = AESGCM(pin_kek)
+                try:
+                    mk = aesgcm.decrypt(pin_iv, pin_enc_mk, b"PVLT_PIN_V2")
+                except Exception:
+                    return False
 
-            expected_tag = hmac.new(computed_hash, mk, hashlib.sha256).digest()
-            if not hmac.compare_digest(mk_tag, expected_tag):
-                raise KeyManagerError("Master key integrity mismatch.")
+                if len(mk) != 32:
+                    return False
 
-            self._load_keys(mk)
-            return True
+                self._load_keys(mk)
+                return True
+
+            elif magic == self.KEY_FILE_MAGIC_V1:
+                with open(self.key_store_path, "rb") as f:
+                    f.seek(8)
+                    blob_len = struct.unpack(">I", f.read(4))[0]
+                    dpapi_blob = f.read(blob_len)
+
+                _, decrypted_payload = win32crypt.CryptUnprotectData(
+                    dpapi_blob, None, None, None, 0
+                )
+                mk = decrypted_payload[0:32]
+                pin_salt = decrypted_payload[32:48]
+                stored_pin_hash = decrypted_payload[48:80]
+                mk_tag = decrypted_payload[80:112]
+
+                computed_hash = self.hash_pin(entered_pin, pin_salt)
+                if not hmac.compare_digest(stored_pin_hash, computed_hash):
+                    return False
+
+                expected_tag = hmac.new(computed_hash, mk, hashlib.sha256).digest()
+                if not hmac.compare_digest(mk_tag, expected_tag):
+                    raise KeyManagerError("Master key integrity mismatch.")
+
+                self._load_keys(mk)
+                # Seamlessly upgrade V1 key store to V2
+                try:
+                    self._upgrade_v1_to_v2(mk, entered_pin)
+                except Exception:
+                    pass
+                return True
+
+            else:
+                raise KeyManagerError("Invalid or corrupted key store file header.")
+
         except KeyManagerError:
             raise
-        except Exception as e:
+        except Exception:
             return False
+
+    def _upgrade_v1_to_v2(self, mk: bytes, master_pin: str) -> None:
+        """Transparently rewrites key file into V2 Dual-Slot format."""
+        dpapi_blob = win32crypt.CryptProtectData(
+            mk,
+            "PrivateVaultMasterKey",
+            None,
+            None,
+            None,
+            0
+        )
+        pin_salt = os.urandom(16)
+        pin_kek = self.hash_pin(master_pin, pin_salt)
+        pin_iv = os.urandom(12)
+        aesgcm = AESGCM(pin_kek)
+        pin_enc_mk = aesgcm.encrypt(pin_iv, mk, b"PVLT_PIN_V2")
+        pin_verifier = hmac.new(pin_kek, b"PVLT_PIN_VERIFIER", hashlib.sha256).digest()
+
+        payload = (
+            self.KEY_FILE_MAGIC_V2
+            + struct.pack(">I", len(dpapi_blob))
+            + dpapi_blob
+            + pin_salt
+            + pin_iv
+            + struct.pack(">I", len(pin_enc_mk))
+            + pin_enc_mk
+            + pin_verifier
+        )
+        temp_path = f"{self.key_store_path}.tmp"
+        with open(temp_path, "wb") as f:
+            f.write(payload)
+        os.replace(temp_path, self.key_store_path)
 
     def _load_keys(self, mk: bytes) -> None:
         """Derive subkeys from Master Key and store as mutable bytearrays."""

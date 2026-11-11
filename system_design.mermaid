@@ -1,0 +1,147 @@
+flowchart TB
+    %% =========================================================================
+    %% SYSTEM DESIGN: PRIVATE VAULT DESKTOP APPLICATION
+    %% Secure Photo/Video Vault with Facial Biometrics & AES-256-GCM Encryption
+    %% =========================================================================
+
+    subgraph USER_HW["1. Lớp Thiết bị & Tương tác Người dùng (User & Hardware Layer)"]
+        USER["Người dùng (User)"]
+        WEBCAM["Webcam (OpenCV VideoCapture)"]
+        INPUT_DEV["Bàn phím & Chuột (User Activity Events)"]
+        DISPLAY["Màn hình hiển thị (PySide6 Desktop GUI)"]
+    end
+
+    subgraph UI_LAYER["2. Lớp Giao diện Người dùng (Presentation Layer - PySide6)"]
+        MAIN_WIN["MainWindow (Bộ điều phối & Quản lý màn hình)"]
+        EVENT_FILTER["UserActivityFilter (Bắt sự kiện chuột/phím reset idle)"]
+        
+        AUTH_SCR["AuthScreen (Đăng nhập khuôn mặt & Live Camera Feed)"]
+        REG_SCR["RegisterScreen (Khởi tạo kho, Master PIN & Quét khuôn mặt)"]
+        VAULT_SCR["VaultScreen (Thư viện lưới ảnh/video, Album & Tìm kiếm)"]
+        VIEWER_DLG["ViewerDialog (Trình xem ảnh HD & Phát video QMediaPlayer)"]
+        SETTINGS_DLG["SettingsDialog (Cài đặt bảo mật, Auto-lock & Audit Log)"]
+    end
+
+    subgraph CORE_SERVICES["3. Lớp Dịch vụ & Điều phối Nghiệp vụ (Application Service Layer)"]
+        VAULT_SVC["VaultService (Quản lý nhập, xuất, kiểm tra toàn vẹn, xóa an toàn)"]
+        SESSION_MGR["SessionManager (Quản lý phiên, đếm thời gian idle, khóa lũy tiến)"]
+        PLAYBACK_MGR["MediaPlaybackManager (Quản lý stream giải mã & dọn dẹp file tạm)"]
+    end
+
+    subgraph AUTH_BIOMETRICS["4. Đường ống Xác thực Sinh trắc học (Biometric Authentication Pipeline)"]
+        YUNET["YuNet ONNX Model (Phát hiện khuôn mặt & 5 Landmarks)"]
+        LIVENESS["LivenessChallengeEngine (Khử Roll, Tính Yaw/Pitch/Blink tương đối, EMA Smoothing & Hold frames)"]
+        SFACE["SFace ONNX Model (Trích xuất 128-d Feature Embedding)"]
+        BIO_TOKEN["EncryptedBiometricToken (Mã hóa tức thì bằng AES-256-GCM với K_bio, xóa ngay RAM thô)"]
+        MATCH_SCOPE["Protected Matching Domain (Phạm vi đối sánh bảo vệ: giải mã tạm thời & zeroing memory)"]
+        COSINE_MATCH["Cosine Similarity Matching (Ngưỡng SFace >= 0.363)"]
+        PIN_FALLBACK["PIN Verification Engine (HMAC-SHA256 & PBKDF2)"]
+    end
+
+    subgraph CRYPTO_ENGINE["5. Hệ thống Mật mã học & Quản lý Khóa (Cryptographic Engine)"]
+        KEY_MGR["KeyManager (Quản lý vòng đời Master Key & bọc khóa)"]
+        HKDF["HKDF-SHA256 Key Derivation (Dẫn xuất K_kek, K_db, K_bio)"]
+        KEY_WRAP["RFC 3394 AES Key Wrap (Bọc và mở bọc DEK per-file)"]
+        FILE_CIPHER["FileCipher (Mã hóa/Giải mã AES-256-GCM theo khối 1MB)"]
+        SECURE_MEM["SecureMemory / zero_memory (Ghi đè 0 vào RAM khi khóa kho)"]
+    end
+
+    subgraph DATA_ACCESS["6. Lớp Truy xuất Dữ liệu (Data Access Layer - Repositories)"]
+        DB_MGR["DBManager (Quản lý kết nối SQLCipher & WAL Mode)"]
+        MEDIA_REPO["MediaRepository (CRUD thông tin tệp, UUID, checksum SHA-256)"]
+        ALBUM_REPO["AlbumRepository (Quản lý danh mục Album)"]
+        BIO_REPO["BiometricRepository (Mã hóa 2 lớp vector đặc trưng khuôn mặt)"]
+        AUDIT_REPO["AuditLogRepository (Ghi nhật ký sự kiện bảo mật không chứa secret)"]
+        SETTINGS_REPO["SettingsRepository (Lưu cấu hình thời gian khóa, chính sách)"]
+    end
+
+    subgraph STORAGE_LAYER["7. Lưu trữ Dữ liệu Cục bộ (Data-at-Rest Storage Layer)"]
+        KEY_STORE["vault_data/vault.keys (Master Key bọc bởi Windows DPAPI)"]
+        SQLCIPHER_DB["vault_data/vault.db (Cơ sở dữ liệu SQLite mã hóa toàn bộ trang)"]
+        ENC_FILES["vault_data/files/*.enc (Tệp ảnh/video mã hóa từng khối + 128-bit Tag)"]
+        ONNX_MODELS["models/*.onnx (Mô hình YuNet & SFace chạy trên CPU)"]
+    end
+
+    subgraph OS_SECURITY["8. Ranh giới Bảo mật Hệ điều hành (Windows OS Security Boundary)"]
+        DPAPI["Windows DPAPI (CryptProtectData / CryptUnprotectData)"]
+        MEM_ISOLATION["Process Memory Isolation (Khóa chỉ tồn tại trong RAM tiến trình)"]
+    end
+
+    %% =========================================================================
+    %% RELATIONSHIPS & DATA FLOWS
+    %% =========================================================================
+
+    %% User Interactions
+    USER -->|Tương tác bàn phím, chuột| INPUT_DEV
+    USER -->|Hình ảnh khuôn mặt trực tiếp| WEBCAM
+    DISPLAY -->|Hiển thị trạng thái & nội dung| USER
+
+    INPUT_DEV -->|Gửi sự kiện tương tác| EVENT_FILTER
+    EVENT_FILTER -->|Reset bộ đếm thời gian idle| SESSION_MGR
+    MAIN_WIN -->|Điều hướng màn hình active| DISPLAY
+
+    %% Screen Navigation
+    MAIN_WIN --> AUTH_SCR
+    MAIN_WIN --> REG_SCR
+    MAIN_WIN --> VAULT_SCR
+    VAULT_SCR --> VIEWER_DLG
+    VAULT_SCR --> SETTINGS_DLG
+
+    %% Authentication Flow
+    WEBCAM -->|Frame hình ảnh| AUTH_SCR
+    WEBCAM -->|Frame hình ảnh| REG_SCR
+    AUTH_SCR -->|Gửi frame phân tích| YUNET
+    YUNET -->|BBox & 5 Điểm mốc mặt| LIVENESS
+    LIVENESS -->|Đạt thử thách chuyển tiếp| SFACE
+    ONNX_MODELS -.->|Nạp trọng số mô hình CPU| YUNET
+    ONNX_MODELS -.->|Nạp trọng số mô hình CPU| SFACE
+
+    SFACE -->|Vector thô 128-d trích xuất| BIO_TOKEN
+    BIO_TOKEN -->|EncryptedBiometricToken (không lộ vector rõ)| MATCH_SCOPE
+    MATCH_SCOPE -->|So khớp Cosine nội bộ| COSINE_MATCH
+    COSINE_MATCH -->|Chỉ trả về kết quả boolean & score| AUTH_SCR
+    AUTH_SCR -->|Dự phòng khi không có camera| PIN_FALLBACK
+
+    %% Unlocking & Key Derivation Flow
+    AUTH_SCR -->|Xác thực thành công| KEY_MGR
+    PIN_FALLBACK -->|Xác thực PIN đúng| KEY_MGR
+    KEY_MGR -->|Yêu cầu mở bọc Master Key| DPAPI
+    DPAPI -->|Đọc và giải mã dữ liệu khóa| KEY_STORE
+    KEY_MGR -->|Dẫn xuất 3 subkey từ MK| HKDF
+    HKDF -->|K_kek| KEY_WRAP
+    HKDF -->|K_db (hex)| DB_MGR
+    HKDF -->|K_bio| BIO_REPO
+
+    %% Database Initialization & Access
+    DB_MGR -->|Áp dụng PRAGMA key = K_db| SQLCIPHER_DB
+    DB_MGR --> MEDIA_REPO
+    DB_MGR --> ALBUM_REPO
+    DB_MGR --> BIO_REPO
+    DB_MGR --> AUDIT_REPO
+    DB_MGR --> SETTINGS_REPO
+
+    %% Ingestion & Vault File Management
+    VAULT_SCR -->|Yêu cầu nhập/xuất/xóa tệp| VAULT_SVC
+    VAULT_SVC -->|Tạo DEK ngẫu nhiên & bọc bằng K_kek| KEY_WRAP
+    VAULT_SVC -->|Ghi tệp mã hóa AES-256-GCM| FILE_CIPHER
+    FILE_CIPHER -->|Lưu trữ các khối mã hóa 1MB| ENC_FILES
+    VAULT_SVC -->|Lưu metadata, thumbnail & SHA-256| MEDIA_REPO
+    VAULT_SVC -->|Ghi log sự kiện| AUDIT_REPO
+
+    %% Media Playback & Ephemeral Decryption
+    VIEWER_DLG -->|Yêu cầu phát media| PLAYBACK_MGR
+    PLAYBACK_MGR -->|Stream giải mã từng khối qua DEK| FILE_CIPHER
+    FILE_CIPHER -->|Đọc khối mã hóa| ENC_FILES
+    PLAYBACK_MGR -->|Ảnh: Nạp trực tiếp vào QPixmap RAM| DISPLAY
+    PLAYBACK_MGR -->|Video: Tạo file phát tạm thời| DISPLAY
+
+    %% Auto-Lock & Memory Cleanup Flow
+    SESSION_MGR -->|Phát hiện quá 5 phút idle hoặc sai 5 lần| MAIN_WIN
+    VAULT_SCR -->|Người dùng bấm nút Khóa ngay| SESSION_MGR
+    MAIN_WIN -->|Kích hoạt dọn dẹp khẩn cấp| PLAYBACK_MGR
+    PLAYBACK_MGR -->|Xóa và ghi đè 0 các file video tạm| MEM_ISOLATION
+    MAIN_WIN -->|Đóng kết nối SQLCipher| DB_MGR
+    MAIN_WIN -->|Kích hoạt xóa khóa trong bộ nhớ| SECURE_MEM
+    SECURE_MEM -->|Ghi đè 0 vào MK, K_kek, K_db, K_bio| KEY_MGR
+    MAIN_WIN -->|Chuyển giao diện về AuthScreen| AUTH_SCR
+
