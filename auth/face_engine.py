@@ -8,6 +8,7 @@ import os
 import time
 import uuid
 import hashlib
+import threading
 from typing import Optional, Tuple, List, Dict, Any
 from dataclasses import dataclass
 import numpy as np
@@ -66,6 +67,7 @@ class FaceEngine:
         self._detector: Optional[cv2.FaceDetectorYN] = None
         self._recognizer: Optional[cv2.FaceRecognizerSF] = None
         self._current_input_size = (320, 320)
+        self._lock = threading.Lock()
 
         self._load_models()
 
@@ -91,6 +93,8 @@ class FaceEngine:
     def detect_faces(self, frame: np.ndarray) -> Optional[np.ndarray]:
         """
         Detects faces in frame. Returns array of detected faces or None.
+        Automatically downscales frames wider than 640px for fast CPU YuNet detection
+        and maps coordinates back to original frame dimensions.
         Each face has 15 elements:
         [0..3]: bbox (x, y, w, h)
         [4..13]: 5 landmarks (right_eye, left_eye, nose, right_mouth, left_mouth)
@@ -100,22 +104,52 @@ class FaceEngine:
             return None
 
         h, w = frame.shape[:2]
-        if (w, h) != self._current_input_size:
-            self._current_input_size = (w, h)
-            self._detector.setInputSize((w, h))
+        if w > 640:
+            scale = 640.0 / w
+            det_w = 640
+            det_h = max(1, int(h * scale))
+            det_frame = cv2.resize(frame, (det_w, det_h), interpolation=cv2.INTER_LINEAR)
+            inv_scale_x = w / float(det_w)
+            inv_scale_y = h / float(det_h)
+        else:
+            det_w, det_h = w, h
+            det_frame = frame
+            inv_scale_x = 1.0
+            inv_scale_y = 1.0
 
-        _, faces = self._detector.detect(frame)
+        with self._lock:
+            if (det_w, det_h) != self._current_input_size:
+                self._current_input_size = (det_w, det_h)
+                self._detector.setInputSize((det_w, det_h))
+
+            _, faces = self._detector.detect(det_frame)
+
+        if faces is not None and (inv_scale_x != 1.0 or inv_scale_y != 1.0):
+            faces = faces.copy()
+            faces[:, 0:14:2] *= inv_scale_x
+            faces[:, 1:14:2] *= inv_scale_y
+
         return faces
+
+    def detect_faces_and_largest(
+        self, frame: np.ndarray
+    ) -> Tuple[Optional[np.ndarray], int, Optional[np.ndarray]]:
+        """
+        Single-pass face detection returning (all_faces, num_faces, largest_face).
+        Avoids duplicate YuNet inference per frame.
+        """
+        faces = self.detect_faces(frame)
+        if faces is None or len(faces) == 0:
+            return None, 0, None
+
+        num_faces = len(faces)
+        largest = max(faces, key=lambda f: f[2] * f[3])
+        return faces, num_faces, largest
 
     def extract_largest_face(self, frame: np.ndarray) -> Optional[np.ndarray]:
         """Returns the face with the largest bounding box area, or None."""
-        faces = self.detect_faces(frame)
-        if faces is None or len(faces) == 0:
-            return None
-
-        # Sort by area w*h descending
-        faces = sorted(faces, key=lambda f: f[2] * f[3], reverse=True)
-        return faces[0]
+        _, _, largest = self.detect_faces_and_largest(frame)
+        return largest
 
     def extract_embedding(self, frame: np.ndarray, face: np.ndarray) -> np.ndarray:
         """
@@ -125,8 +159,9 @@ class FaceEngine:
         if self._recognizer is None:
             raise FaceEngineError("Recognizer model not loaded.")
 
-        aligned_face = self._recognizer.alignCrop(frame, face)
-        embedding = self._recognizer.feature(aligned_face)
+        with self._lock:
+            aligned_face = self._recognizer.alignCrop(frame, face)
+            embedding = self._recognizer.feature(aligned_face)
         return embedding.astype(np.float32)
 
     def extract_and_encrypt_embedding(
@@ -143,8 +178,9 @@ class FaceEngine:
         if self._recognizer is None:
             raise FaceEngineError("Recognizer model not loaded.")
 
-        aligned_face = self._recognizer.alignCrop(frame, face)
-        raw_emb = self._recognizer.feature(aligned_face).astype(np.float32)
+        with self._lock:
+            aligned_face = self._recognizer.alignCrop(frame, face)
+            raw_emb = self._recognizer.feature(aligned_face).astype(np.float32)
 
         # Convert to mutable byte buffer
         emb_bytes = bytearray(raw_emb.tobytes())

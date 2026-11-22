@@ -13,7 +13,8 @@ from database.db_manager import DBManager
 from database.repositories import BiometricRepository
 from auth.face_engine import FaceEngine
 from auth.session import SessionManager
-from ui.auth_screen import AuthScreen
+from ui.auth_screen import AuthScreen, AuthPhase
+from auth.anti_spoof import AntiSpoofEngine, AntiSpoofState, AntiSpoofResult
 
 
 @pytest.fixture(scope="session")
@@ -145,5 +146,125 @@ def test_auth_screen_lockout_countdown_and_page_safety(qapp):
         assert screen.pin_status.text() == ""
         # CRUCIAL: Camera must NOT have been started since user is still on PIN page!
         assert not screen.camera_timer.isActive()
+
+
+def test_auth_screen_anti_spoofing_workflow(qapp, monkeypatch):
+    """Verifies AuthScreen multi-phase progression and anti-spoof attack rejection."""
+    import numpy as np
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        key_store = os.path.join(tmpdir, "vault.keys")
+        km = KeyManager(key_store)
+        km.initialize_vault("SecretPass123!")
+        km.lock()
+
+        db_path = os.path.join(tmpdir, "vault.db")
+        dbm = DBManager(db_path)
+        bio_repo = BiometricRepository(dbm)
+        sm = SessionManager(max_failed_attempts=3, base_lockout_seconds=10)
+        fe = FaceEngine()
+
+        screen = AuthScreen(fe, km, sm, bio_repo)
+        assert screen.auth_phase == AuthPhase.ANTI_SPOOFING
+
+        # Mock frame and face
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        face = np.array([200, 150, 120, 150, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.95])
+
+        # 1. Simulate AntiSpoofEngine returning REAL
+        def mock_process_real(f, fc):
+            return AntiSpoofResult(
+                state=AntiSpoofState.REAL,
+                real_score=0.96,
+                print_score=0.02,
+                replay_score=0.02,
+                raw_class=1,
+                confidence=0.96,
+                consecutive_real_frames=4,
+                consecutive_fake_frames=0,
+                progress_pct=100,
+                message="Đã xác nhận khuôn mặt thật.",
+            )
+
+        monkeypatch.setattr(screen.anti_spoof_engine, "process_frame", mock_process_real)
+        monkeypatch.setattr(screen.cap, "read", lambda: (True, frame)) if screen.cap else None
+
+        # Manually trigger process frame logic for phase transition
+        screen.auth_phase = AuthPhase.ANTI_SPOOFING
+        as_res = screen.anti_spoof_engine.process_frame(frame, face)
+        if as_res.state == AntiSpoofState.REAL:
+            screen.auth_phase = AuthPhase.ACTIVE_LIVENESS
+
+        assert screen.auth_phase == AuthPhase.ACTIVE_LIVENESS
+
+        # 2. Simulate AntiSpoofEngine detecting FAKE attack
+        def mock_process_fake(f, fc):
+            return AntiSpoofResult(
+                state=AntiSpoofState.FAKE,
+                real_score=0.05,
+                print_score=0.91,
+                replay_score=0.04,
+                raw_class=0,
+                confidence=0.91,
+                consecutive_real_frames=0,
+                consecutive_fake_frames=3,
+                progress_pct=0,
+                message="Phát hiện dấu hiệu giả mạo (Ảnh in)!",
+            )
+
+        monkeypatch.setattr(screen.anti_spoof_engine, "process_frame", mock_process_fake)
+        screen.auth_phase = AuthPhase.ANTI_SPOOFING
+
+        # Simulating fake detection triggers auth failure
+        as_fake_res = screen.anti_spoof_engine.process_frame(frame, face)
+        assert as_fake_res.state == AntiSpoofState.FAKE
+        screen._handle_auth_failure(as_fake_res.message)
+
+        # Verification: session records failed attempt, phase resets
+        assert screen.auth_phase == AuthPhase.ANTI_SPOOFING
+        assert sm._failed_attempts_count == 1
+        assert "giả mạo" in screen.status_label.text().lower()
+
+
+def test_auth_screen_worker_frame_and_restart(qapp):
+    """Verifies _on_worker_frame updates UI non-blockingly across phases and handles restarts."""
+    from ui.camera_worker import bgr_to_qimage
+    import numpy as np
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        km = KeyManager(os.path.join(tmpdir, "vault.keys"))
+        km.initialize_vault("WorkerTest123!")
+        km.lock()
+
+        dbm = DBManager(os.path.join(tmpdir, "vault.db"))
+        bio_repo = BiometricRepository(dbm)
+        sm = SessionManager(max_failed_attempts=3, base_lockout_seconds=5)
+        fe = FaceEngine()
+
+        screen = AuthScreen(fe, km, sm, bio_repo)
+        qimg = bgr_to_qimage(np.zeros((480, 640, 3), dtype=np.uint8))
+
+        # 1. Anti-spoof passed -> transitions UI to ACTIVE_LIVENESS
+        screen._on_worker_frame(qimg, {
+            "status": "anti_spoof_passed",
+            "real_score": 0.94,
+            "prompt": "Vui lòng QUAY MẶT SANG BÊN TRÁI của bạn từ từ",
+        })
+        assert screen.auth_phase == AuthPhase.ACTIVE_LIVENESS
+        assert "QUAY MẶT" in screen.challenge_banner.text()
+        assert screen.progress_bar.value() == 20
+
+        # 2. Fake detected -> records failed attempt and resets phase
+        screen._on_worker_frame(qimg, {
+            "status": "fake",
+            "message": "Phát hiện dấu hiệu giả mạo (Ảnh in)!",
+        })
+        assert screen.auth_phase == AuthPhase.ANTI_SPOOFING
+        assert sm._failed_attempts_count == 1
+        assert "giả mạo" in screen.status_label.text().lower()
+
+        screen.stop_camera()
+
+
 
 

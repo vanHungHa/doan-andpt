@@ -1,3 +1,9 @@
+from auth.anti_spoof import (
+    AntiSpoofEngine,
+    AntiSpoofState,
+    AntiSpoofResult,
+    AntiSpoofError,
+)
 from auth.face_engine import (
     FaceEngine,
     FaceEngineError,
@@ -14,6 +20,10 @@ from auth.liveness import (
 from auth.session import SessionManager
 
 __all__ = [
+    "AntiSpoofEngine",
+    "AntiSpoofState",
+    "AntiSpoofResult",
+    "AntiSpoofError",
     "FaceEngine",
     "FaceEngineError",
     "BiometricTokenExpiredError",

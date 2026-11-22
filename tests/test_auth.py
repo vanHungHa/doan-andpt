@@ -195,6 +195,83 @@ def test_liveness_blink():
     assert state == ChallengeState.PASSED
 
 
+def test_liveness_blink_with_image_frame():
+    """Verifies real-pixel eye-patch NCC blink detection without moving nose landmarks."""
+    def make_face_frame(eyes_open: bool) -> np.ndarray:
+        frame = np.full((300, 300, 3), 165, dtype=np.uint8)
+        for cx, cy in [(120, 130), (180, 130)]:
+            if eyes_open:
+                cv2.ellipse(frame, (cx, cy), (9, 5), 0, 0, 360, (230, 230, 230), -1)
+                cv2.circle(frame, (cx, cy), 4, (25, 25, 25), -1)
+            else:
+                cv2.line(frame, (cx - 9, cy), (cx + 9, cy), (105, 105, 105), 2)
+        return frame
+
+    engine = LivenessChallengeEngine(challenge_timeout_sec=5.0)
+    engine.challenges_queue = []
+    engine.current_challenge = ChallengeType.BLINK
+    engine.state = ChallengeState.INITIALIZING
+    engine.start_time = time.time()
+
+    open_frame = make_face_frame(eyes_open=True)
+    closed_frame = make_face_frame(eyes_open=False)
+
+    # Calibrate with open eyes
+    for _ in range(engine.MAX_CALIBRATION_FRAMES):
+        engine.process_frame(BASE_FACE, frame=open_frame)
+    assert engine.state == ChallengeState.AWAITING_ACTION
+
+    # Eyes stay open -> does not trigger blink
+    state, _, _ = engine.process_frame(BASE_FACE, frame=open_frame)
+    assert state == ChallengeState.AWAITING_ACTION
+    assert engine.blink_closed_detected is False
+
+    # Blink: eyes close for 2 frames (landmarks stay completely stationary!)
+    for _ in range(2):
+        engine.process_frame(BASE_FACE, frame=closed_frame)
+    assert engine.blink_closed_detected is True
+
+    # Eyes reopen -> BLINK passed!
+    state, _, tel = engine.process_frame(BASE_FACE, frame=open_frame)
+    assert state == ChallengeState.PASSED
+    assert tel["progress_pct"] == 100
+
+
+def test_liveness_gentle_tilt_up_and_down():
+    """Verifies comfortable ~10-15 deg head tilt up/down succeeds without extreme neck angle."""
+    # 1. Gentle Tilt Up: nose moves up 5px (from 160 to 155.0 on 60px face)
+    eng_up = LivenessChallengeEngine(challenge_timeout_sec=5.0)
+    eng_up.challenges_queue = []
+    eng_up.current_challenge = ChallengeType.TILT_UP
+    eng_up.state = ChallengeState.INITIALIZING
+    eng_up.start_time = time.time()
+    calibrate_engine(eng_up)
+
+    face_gentle_up = BASE_FACE.copy()
+    face_gentle_up[9] = 155.0
+    for _ in range(eng_up.REQUIRED_HOLD_FRAMES + 3):
+        state, _, _ = eng_up.process_frame(face_gentle_up)
+        if state == ChallengeState.PASSED:
+            break
+    assert state == ChallengeState.PASSED
+
+    # 2. Gentle Tilt Down: nose moves down 5px (from 160 to 165.0 on 60px face)
+    eng_down = LivenessChallengeEngine(challenge_timeout_sec=5.0)
+    eng_down.challenges_queue = []
+    eng_down.current_challenge = ChallengeType.TILT_DOWN
+    eng_down.state = ChallengeState.INITIALIZING
+    eng_down.start_time = time.time()
+    calibrate_engine(eng_down)
+
+    face_gentle_down = BASE_FACE.copy()
+    face_gentle_down[9] = 165.0
+    for _ in range(eng_down.REQUIRED_HOLD_FRAMES + 3):
+        state, _, _ = eng_down.process_frame(face_gentle_down)
+        if state == ChallengeState.PASSED:
+            break
+    assert state == ChallengeState.PASSED
+
+
 def test_liveness_rejects_weak_motion_and_requires_hold():
     engine = LivenessChallengeEngine(challenge_timeout_sec=5.0)
     engine.challenges_queue = []

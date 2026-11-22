@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, QEvent, QObject, QTimer
 
+from auth.anti_spoof import AntiSpoofEngine
 from auth.face_engine import FaceEngine
 from auth.session import SessionManager
 from crypto.key_manager import KeyManager
@@ -72,6 +73,7 @@ class MainWindow(QMainWindow):
         self.db_manager = DBManager(self.db_path)
         self.session_manager = SessionManager(auto_lock_timeout_seconds=300, base_lockout_seconds=5)
         self.face_engine = FaceEngine()
+        self.anti_spoof_engine = AntiSpoofEngine()
         self.playback_manager = MediaPlaybackManager()
         self.vault_service = VaultService(self.vault_data_dir, self.key_manager, self.db_manager)
 
@@ -100,6 +102,7 @@ class MainWindow(QMainWindow):
             self.session_manager,
             bio_repo,
             self,
+            anti_spoof_engine=self.anti_spoof_engine,
         )
         self.auth_screen.login_success.connect(self._on_login_success)
         self.stack.addWidget(self.auth_screen)
@@ -110,6 +113,7 @@ class MainWindow(QMainWindow):
             self.key_manager,
             self.db_manager,
             self,
+            anti_spoof_engine=self.anti_spoof_engine,
         )
         self.register_screen.registration_completed.connect(self._on_registration_completed)
         self.stack.addWidget(self.register_screen)

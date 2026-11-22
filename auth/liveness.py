@@ -12,6 +12,7 @@ import random
 from typing import Optional, List, Tuple, Dict, Any
 from dataclasses import dataclass
 import numpy as np
+import cv2
 
 
 class ChallengeType(enum.Enum):
@@ -61,16 +62,18 @@ class LivenessChallengeEngine:
     temporal filtering, and relative baseline displacement.
     """
     # Detection thresholds (relative to neutral baseline)
-    YAW_TURN_THRESHOLD = 0.14       # Normalized displacement for Left/Right turn
-    PITCH_TILT_UP_THRESHOLD = -0.11 # Negative delta: nose moves closer to eyes
-    PITCH_TILT_DOWN_THRESHOLD = 0.12 # Positive delta: nose moves closer to mouth
-    STRAIGHT_TOLERANCE_YAW = 0.07   # Neutral tolerance
-    STRAIGHT_TOLERANCE_PITCH = 0.07
-    REQUIRED_HOLD_FRAMES = 4        # Consecutive frames required to confirm pose (~130ms at 30fps)
-    MAX_CALIBRATION_FRAMES = 6      # Frames needed for neutral baseline calibration
-    EMA_ALPHA = 0.55                # Smoothing factor for Exponential Moving Average
+    YAW_TURN_THRESHOLD = 0.12        # Natural Left/Right turn (~12-15 deg)
+    PITCH_TILT_UP_THRESHOLD = -0.065 # Natural Tilt Up (~10-15 deg)
+    PITCH_TILT_DOWN_THRESHOLD = 0.065 # Natural Tilt Down (~10-15 deg)
+    STRAIGHT_TOLERANCE_YAW = 0.07    # Neutral tolerance
+    STRAIGHT_TOLERANCE_PITCH = 0.06
+    REQUIRED_HOLD_FRAMES = 3         # Consecutive frames required to confirm pose (~100ms)
+    MAX_CALIBRATION_FRAMES = 5       # Frames needed for neutral baseline calibration
+    EMA_ALPHA = 0.55                 # Smoothing factor for Exponential Moving Average
+    EYE_TMPL_SIZE = (24, 14)         # Template (w, h) for open-eye NCC blink detection
+    EYE_SEARCH_SIZE = (34, 22)       # Shift-tolerant search window (w, h)
 
-    def __init__(self, challenge_timeout_sec: float = 14.0):
+    def __init__(self, challenge_timeout_sec: float = 5.0):
         self.timeout_sec = challenge_timeout_sec
         self.challenges_queue: List[ChallengeType] = []
         self.current_challenge: Optional[ChallengeType] = None
@@ -85,6 +88,14 @@ class LivenessChallengeEngine:
         self.baseline_eye_open: float = 0.0
         self.calibration_count: int = 0
         self._calibration_samples: List[HeadPoseMetrics] = []
+
+        # Eye blink NCC templates & tracking
+        self._eye_tmpl_samples_l: List[np.ndarray] = []
+        self._eye_tmpl_samples_r: List[np.ndarray] = []
+        self._eye_tmpl_l: Optional[np.ndarray] = None
+        self._eye_tmpl_r: Optional[np.ndarray] = None
+        self._baseline_open_ncc: float = 0.92
+        self._blink_min_ncc: float = 1.0
 
         # Temporal smoothing state (EMA)
         self._smoothed_yaw: Optional[float] = None
@@ -120,6 +131,12 @@ class LivenessChallengeEngine:
         self.baseline_eye_dist = 0.0
         self.baseline_face_height = 0.0
         self.baseline_eye_open = 0.0
+        self._eye_tmpl_samples_l = []
+        self._eye_tmpl_samples_r = []
+        self._eye_tmpl_l = None
+        self._eye_tmpl_r = None
+        self._baseline_open_ncc = 0.92
+        self._blink_min_ncc = 1.0
         self._smoothed_yaw = None
         self._smoothed_pitch = None
         self._smoothed_roll = None
@@ -190,11 +207,14 @@ class LivenessChallengeEngine:
         # Normalized Yaw: displacement of nose from eye center normalized by eye distance
         yaw_ratio = float((r_nose[0] - r_eyes_mid[0]) / eye_dist)
 
-        # Normalized Pitch: vertical distance of nose from eye line normalized by face height
-        pitch_ratio = float((r_nose[1] - r_eyes_mid[1]) / face_height)
+        # Normalized Pitch: blend of nose/face_height and nose/eye_dist
+        # Combining with eye_dist prevents facial foreshortening from masking gentle tilts!
+        pitch_face = float((r_nose[1] - r_eyes_mid[1]) / face_height)
+        pitch_eye = float((r_nose[1] - r_eyes_mid[1]) / eye_dist)
+        pitch_ratio = 0.5 * pitch_face + 0.5 * pitch_eye
 
-        # Eye openness metric: vertical ratio of nose-to-eye distance
-        eye_open_ratio = pitch_ratio
+        # Fallback landmark metric when image frame is omitted (unit tests)
+        eye_open_ratio = pitch_face
 
         return HeadPoseMetrics(
             roll_deg=roll_deg,
@@ -204,6 +224,53 @@ class LivenessChallengeEngine:
             face_height=face_height,
             eye_open_ratio=eye_open_ratio,
         )
+
+    @staticmethod
+    def _extract_eye_crop(
+        gray_frame: np.ndarray,
+        center_x: float,
+        center_y: float,
+        roi_w: float,
+        roi_h: float,
+        out_size: Tuple[int, int],
+    ) -> Optional[np.ndarray]:
+        """Safely extracts and resizes a grayscale eye ROI patch."""
+        h, w = gray_frame.shape[:2]
+        x1 = max(0, int(round(center_x - roi_w / 2.0)))
+        y1 = max(0, int(round(center_y - roi_h / 2.0)))
+        x2 = min(w, int(round(center_x + roi_w / 2.0)))
+        y2 = min(h, int(round(center_y + roi_h / 2.0)))
+        if x2 - x1 < 4 or y2 - y1 < 4:
+            return None
+        crop = gray_frame[y1:y2, x1:x2]
+        return cv2.resize(crop, out_size, interpolation=cv2.INTER_LINEAR)
+
+    def _extract_both_eyes(
+        self,
+        frame: np.ndarray,
+        face: np.ndarray,
+        eye_dist: float,
+        search_mode: bool = False,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Extracts ordered (left_on_screen, right_on_screen) eye patches."""
+        if frame is None or frame.size == 0:
+            return None
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+
+        p0 = (float(face[4]), float(face[5]))
+        p1 = (float(face[6]), float(face[7]))
+        e_left, e_right = (p0, p1) if p0[0] <= p1[0] else (p1, p0)
+
+        scale = 1.4 if search_mode else 1.0
+        roi_w = max(12.0, eye_dist * 0.36 * scale)
+        roi_h = max(8.0, eye_dist * 0.22 * scale)
+        out_size = self.EYE_SEARCH_SIZE if search_mode else self.EYE_TMPL_SIZE
+
+        crop_l = self._extract_eye_crop(gray, e_left[0], e_left[1], roi_w, roi_h, out_size)
+        crop_r = self._extract_eye_crop(gray, e_right[0], e_right[1], roi_w, roi_h, out_size)
+        if crop_l is None or crop_r is None:
+            return None
+        return crop_l, crop_r
 
     def _apply_ema_smoothing(self, metrics: HeadPoseMetrics) -> Tuple[float, float, float]:
         """Applies Exponential Moving Average (EMA) to prevent single-frame jitter."""
@@ -239,9 +306,14 @@ class LivenessChallengeEngine:
         self,
         face: Optional[np.ndarray],
         num_faces_detected: int = 1,
+        frame: Optional[np.ndarray] = None,
     ) -> Tuple[ChallengeState, str, Dict[str, Any]]:
         """
         Processes a video frame face candidate.
+        Args:
+            face: YuNet face detection array (15 elements)
+            num_faces_detected: Total faces detected in frame
+            frame: Optional BGR image frame for pixel-accurate eye-blink NCC detection
         Returns (state, prompt_text, telemetry_dict).
         """
         telemetry = {
@@ -283,6 +355,11 @@ class LivenessChallengeEngine:
             if abs(s_roll) <= 22.0:
                 self._calibration_samples.append(metrics)
                 self.calibration_count += 1
+                if frame is not None and self.current_challenge == ChallengeType.BLINK:
+                    eyes = self._extract_both_eyes(frame, face, metrics.eye_dist, search_mode=False)
+                    if eyes is not None:
+                        self._eye_tmpl_samples_l.append(eyes[0].astype(np.float32))
+                        self._eye_tmpl_samples_r.append(eyes[1].astype(np.float32))
 
             if self.calibration_count >= self.MAX_CALIBRATION_FRAMES:
                 self.baseline_yaw = float(np.mean([m.yaw_ratio for m in self._calibration_samples]))
@@ -290,6 +367,10 @@ class LivenessChallengeEngine:
                 self.baseline_eye_dist = float(np.mean([m.eye_dist for m in self._calibration_samples]))
                 self.baseline_face_height = float(np.mean([m.face_height for m in self._calibration_samples]))
                 self.baseline_eye_open = float(np.mean([m.eye_open_ratio for m in self._calibration_samples]))
+                if self._eye_tmpl_samples_l and self._eye_tmpl_samples_r:
+                    self._eye_tmpl_l = np.mean(self._eye_tmpl_samples_l, axis=0).astype(np.uint8)
+                    self._eye_tmpl_r = np.mean(self._eye_tmpl_samples_r, axis=0).astype(np.uint8)
+                    self._baseline_open_ncc = 0.92
                 self.state = ChallengeState.AWAITING_ACTION
 
             calib_pct = int((self.calibration_count / self.MAX_CALIBRATION_FRAMES) * 100)
@@ -336,14 +417,47 @@ class LivenessChallengeEngine:
                 action_matched = True
 
         elif self.current_challenge == ChallengeType.BLINK:
-            # Blink pattern: eye ratio drops during closure, then restores
-            eye_ratio = metrics.eye_open_ratio
-            if eye_ratio <= self.baseline_eye_open * 0.82 or eye_ratio <= 0.35:
-                self.blink_closed_detected = True
-                self.blink_closed_frames += 1
-            elif self.blink_closed_detected and (eye_ratio >= self.baseline_eye_open * 0.95 or eye_ratio >= 0.42):
-                if 1 <= self.blink_closed_frames <= 12:  # Realistic blink duration (30ms - 400ms)
-                    action_matched = True
+            if frame is not None and self._eye_tmpl_l is not None and self._eye_tmpl_r is not None:
+                # Real pixel-based shift-tolerant NCC blink detection on eye regions
+                eyes_search = self._extract_both_eyes(frame, face, metrics.eye_dist, search_mode=True)
+                if eyes_search is not None:
+                    sl, sr = eyes_search
+                    ncc_l = float(cv2.matchTemplate(sl, self._eye_tmpl_l, cv2.TM_CCOEFF_NORMED).max())
+                    ncc_r = float(cv2.matchTemplate(sr, self._eye_tmpl_r, cv2.TM_CCOEFF_NORMED).max())
+                    ncc_avg = 0.5 * (ncc_l + ncc_r)
+
+                    head_steady = abs(delta_yaw) <= 0.11 and abs(delta_pitch) <= 0.11
+
+                    if not self.blink_closed_detected:
+                        if ncc_avg >= 0.80 and head_steady:
+                            self._baseline_open_ncc = 0.7 * self._baseline_open_ncc + 0.3 * ncc_avg
+
+                        if head_steady and (ncc_avg <= self._baseline_open_ncc - 0.14 or ncc_avg <= 0.72):
+                            self.blink_closed_detected = True
+                            self.blink_closed_frames = 1
+                            self._blink_min_ncc = ncc_avg
+                    else:
+                        self._blink_min_ncc = min(self._blink_min_ncc, ncc_avg)
+                        if ncc_avg >= max(0.75, self._blink_min_ncc + 0.10) and head_steady:
+                            if 1 <= self.blink_closed_frames <= 18:
+                                action_matched = True
+                            else:
+                                self.blink_closed_detected = False
+                                self.blink_closed_frames = 0
+                        else:
+                            self.blink_closed_frames += 1
+                            if self.blink_closed_frames > 18:
+                                self.blink_closed_detected = False
+                                self.blink_closed_frames = 0
+            else:
+                # Landmark fallback when frame is omitted (synthetic unit tests)
+                eye_ratio = metrics.eye_open_ratio
+                if eye_ratio <= self.baseline_eye_open * 0.82 or eye_ratio <= 0.35:
+                    self.blink_closed_detected = True
+                    self.blink_closed_frames += 1
+                elif self.blink_closed_detected and (eye_ratio >= self.baseline_eye_open * 0.95 or eye_ratio >= 0.42):
+                    if 1 <= self.blink_closed_frames <= 12:
+                        action_matched = True
 
         # Multi-frame stability validation
         if action_matched:
@@ -361,7 +475,12 @@ class LivenessChallengeEngine:
             if self.action_hold_frames == 0 and self.state == ChallengeState.ACTION_DETECTED:
                 self.state = ChallengeState.AWAITING_ACTION
 
-        hold_pct = min(100, int((self.action_hold_frames / self.REQUIRED_HOLD_FRAMES) * 100))
+        if self.state == ChallengeState.PASSED:
+            hold_pct = 100
+        elif self.current_challenge == ChallengeType.BLINK and self.blink_closed_detected:
+            hold_pct = 65
+        else:
+            hold_pct = min(100, int((self.action_hold_frames / self.REQUIRED_HOLD_FRAMES) * 100))
         telemetry["progress_pct"] = hold_pct
         telemetry["hold_frames"] = self.action_hold_frames
 

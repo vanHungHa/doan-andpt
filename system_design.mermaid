@@ -28,14 +28,15 @@ flowchart TB
         PLAYBACK_MGR["MediaPlaybackManager (Quản lý stream giải mã & dọn dẹp file tạm)"]
     end
 
-    subgraph AUTH_BIOMETRICS["4. Đường ống Xác thực Sinh trắc học (Biometric Authentication Pipeline)"]
+    subgraph AUTH_BIOMETRICS["4. Đường ống Xác thực Sinh trắc học 3 Lớp (3-Layer Biometric Authentication Pipeline)"]
         YUNET["YuNet ONNX Model (Phát hiện khuôn mặt & 5 Landmarks)"]
-        LIVENESS["LivenessChallengeEngine (Khử Roll, Tính Yaw/Pitch/Blink tương đối, EMA Smoothing & Hold frames)"]
+        ANTI_SPOOF["MiniFASNetV2 ONNX (Passive Anti-Spoofing: Crop 2.7x, Softmax 3-class [Print/Real/Replay], EMA Smoothing)"]
+        LIVENESS["LivenessChallengeEngine (Active Liveness: Khử Roll, Tính Yaw/Pitch/Blink, Hold Frames)"]
         SFACE["SFace ONNX Model (Trích xuất 128-d Feature Embedding)"]
         BIO_TOKEN["EncryptedBiometricToken (Mã hóa tức thì bằng AES-256-GCM với K_bio, xóa ngay RAM thô)"]
         MATCH_SCOPE["Protected Matching Domain (Phạm vi đối sánh bảo vệ: giải mã tạm thời & zeroing memory)"]
         COSINE_MATCH["Cosine Similarity Matching (Ngưỡng SFace >= 0.363)"]
-        PIN_FALLBACK["PIN Verification Engine (HMAC-SHA256 & PBKDF2)"]
+        PIN_FALLBACK["PIN Verification Engine (Dual-Slot KEK & PBKDF2)"]
     end
 
     subgraph CRYPTO_ENGINE["5. Hệ thống Mật mã học & Quản lý Khóa (Cryptographic Engine)"]
@@ -59,7 +60,7 @@ flowchart TB
         KEY_STORE["vault_data/vault.keys (Master Key bọc bởi Windows DPAPI)"]
         SQLCIPHER_DB["vault_data/vault.db (Cơ sở dữ liệu SQLite mã hóa toàn bộ trang)"]
         ENC_FILES["vault_data/files/*.enc (Tệp ảnh/video mã hóa từng khối + 128-bit Tag)"]
-        ONNX_MODELS["models/*.onnx (Mô hình YuNet & SFace chạy trên CPU)"]
+        ONNX_MODELS["models/*.onnx (Mô hình YuNet, MiniFASNetV2 & SFace chạy trên CPU)"]
     end
 
     subgraph OS_SECURITY["8. Ranh giới Bảo mật Hệ điều hành (Windows OS Security Boundary)"]
@@ -91,9 +92,12 @@ flowchart TB
     WEBCAM -->|Frame hình ảnh| AUTH_SCR
     WEBCAM -->|Frame hình ảnh| REG_SCR
     AUTH_SCR -->|Gửi frame phân tích| YUNET
-    YUNET -->|BBox & 5 Điểm mốc mặt| LIVENESS
-    LIVENESS -->|Đạt thử thách chuyển tiếp| SFACE
+    YUNET -->|1. BBox & 5 Điểm mốc mặt| ANTI_SPOOF
+    ANTI_SPOOF -->|2. Xác nhận REAL qua nhiều frame| LIVENESS
+    ANTI_SPOOF -.->|Phát hiện FAKE: ảnh in / màn hình| AUTH_SCR
+    LIVENESS -->|3. Đạt thử thách cử động| SFACE
     ONNX_MODELS -.->|Nạp trọng số mô hình CPU| YUNET
+    ONNX_MODELS -.->|Nạp trọng số MiniFASNetV2| ANTI_SPOOF
     ONNX_MODELS -.->|Nạp trọng số mô hình CPU| SFACE
 
     SFACE -->|Vector thô 128-d trích xuất| BIO_TOKEN
