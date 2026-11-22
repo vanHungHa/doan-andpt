@@ -29,6 +29,7 @@ import enum
 from auth.face_engine import FaceEngine
 from auth.liveness import LivenessChallengeEngine, ChallengeState, ChallengeType
 from auth.anti_spoof import AntiSpoofEngine, AntiSpoofState, AntiSpoofResult
+from auth.distance import FaceDistanceEstimator
 from auth.session import SessionManager
 from crypto.key_manager import KeyManager
 from database.repositories import BiometricRepository
@@ -62,6 +63,7 @@ class AuthScreen(QWidget):
         self.session_manager = session_manager
         self.bio_repo = bio_repo
         self.anti_spoof_engine = anti_spoof_engine or AntiSpoofEngine()
+        self.distance_estimator = FaceDistanceEstimator()
 
         self.auth_phase: AuthPhase = AuthPhase.ANTI_SPOOFING
         self._frame_count: int = 0
@@ -71,6 +73,7 @@ class AuthScreen(QWidget):
         self.cap: Optional[cv2.VideoCapture] = None
         self.camera_timer = QTimer(self)
         self._camera_worker: Optional[AuthCameraWorker] = None
+        self._retiring_workers: list = []
 
         self.lockout_timer = QTimer(self)
         self.lockout_timer.timeout.connect(self._check_lockout_tick)
@@ -230,30 +233,46 @@ class AuthScreen(QWidget):
             self.face_engine,
             self.anti_spoof_engine,
             self.liveness_engine,
+            distance_estimator=self.distance_estimator,
             camera_index=0,
-            parent=self,
+            parent=None,
         )
         worker.frame_ready.connect(self._on_worker_frame)
         worker.camera_error.connect(self._on_worker_error)
         self._camera_worker = worker
         worker.start()
 
-    def stop_camera(self) -> None:
-        """Stops background camera worker and releases hardware safely."""
+    def _retire_worker(self, worker) -> None:
+        if worker in self._retiring_workers:
+            self._retiring_workers.remove(worker)
+        worker.deleteLater()
+
+    def stop_camera(self, wait_forever: bool = False) -> None:
+        """Stops background camera worker and releases hardware safely without destroying running QThread."""
         self._restart_token += 1
         self.camera_timer.stop()
         if self._camera_worker is not None:
+            worker = self._camera_worker
+            self._camera_worker = None
             try:
-                self._camera_worker.frame_ready.disconnect(self._on_worker_frame)
-                self._camera_worker.camera_error.disconnect(self._on_worker_error)
+                worker.frame_ready.disconnect(self._on_worker_frame)
+                worker.camera_error.disconnect(self._on_worker_error)
             except Exception:
                 pass
-            self._camera_worker.stop()
-            self._camera_worker = None
+            worker.stop(wait_forever=wait_forever)
+            if worker.isRunning():
+                self._retiring_workers.append(worker)
+                worker.finished.connect(lambda w=worker: self._retire_worker(w))
+            else:
+                worker.deleteLater()
 
         if self.cap is not None and self.cap.isOpened():
             self.cap.release()
             self.cap = None
+
+    def closeEvent(self, event) -> None:
+        self.stop_camera(wait_forever=True)
+        super().closeEvent(event)
 
     def _reset_ui_for_auth(self) -> None:
         """Resets UI state for Phase 1 Anti-Spoofing."""
@@ -348,8 +367,22 @@ class AuthScreen(QWidget):
 
         if status == "no_face":
             self.challenge_banner.setText("Không tìm thấy khuôn mặt trong khung hình")
-            self.status_label.setText("Hướng khuôn mặt vào giữa khung hình")
+            self.status_label.setText("Hướng khuôn mặt vào giữa khung hình (cách camera 20-40 cm)")
             return
+
+        if status == "distance_invalid":
+            msg = payload.get("message", "Khoảng cách không hợp lệ (yêu cầu 20-40 cm)")
+            self.progress_bar.setValue(0)
+            self.challenge_banner.setText("📏 ĐIỀU CHỈNH KHOẢNG CÁCH (20 - 40 cm)")
+            self.challenge_banner.setStyleSheet(
+                "background-color: #78350F; color: #FCD34D; font-weight: bold; font-size: 14px; "
+                "padding: 10px; border-radius: 8px; border: 1px solid #D97706;"
+            )
+            self.status_label.setText(f"⚠️ {msg}")
+            return
+
+        dist_res = payload.get("distance")
+        dist_info = f" | Khoảng cách: {dist_res.distance_cm:.1f} cm" if dist_res else ""
 
         if status == "anti_spoof_progress":
             as_res = payload.get("anti_spoof")
@@ -361,7 +394,7 @@ class AuthScreen(QWidget):
                     "padding: 10px; border-radius: 8px; border: 1px solid #334155;"
                 )
                 self.status_label.setText(
-                    f"Phân tích quang phổ da: {as_res.real_score * 100:.1f}% | Vui lòng giữ yên khuôn mặt"
+                    f"Phân tích quang phổ da: {as_res.real_score * 100:.1f}%{dist_info}"
                 )
             return
 
@@ -374,7 +407,7 @@ class AuthScreen(QWidget):
                 "padding: 10px; border-radius: 8px; border: 1px solid #059669;"
             )
             self.status_label.setText(
-                f"✅ Đã xác nhận người thật ({real_score * 100:.1f}%). Bắt đầu thử thách cử động:"
+                f"✅ Đã xác nhận người thật ({real_score * 100:.1f}%){dist_info}"
             )
             self.progress_bar.setValue(20)
             return
@@ -385,6 +418,8 @@ class AuthScreen(QWidget):
             telemetry = payload.get("telemetry", {})
             self.challenge_banner.setText(prompt)
             self.progress_bar.setValue(telemetry.get("progress_pct", 0))
+            if dist_res:
+                self.status_label.setText(f"Thực hiện thử thách{dist_info} (hợp lệ: 20-40 cm)")
 
             if state in (ChallengeState.ACTION_DETECTED, ChallengeState.HOLDING_ACTION):
                 self.challenge_banner.setStyleSheet(
