@@ -263,7 +263,16 @@ def test_auth_screen_worker_frame_and_restart(qapp):
         assert sm._failed_attempts_count == 1
         assert "giả mạo" in screen.status_label.text().lower()
 
-        screen.stop_camera()
+        # 3. Distance out of 20-40 cm range -> blocks progress and shows distance guidance
+        screen._on_worker_frame(qimg, {
+            "status": "distance_invalid",
+            "message": "Quá xa camera (48.0 cm). Vui lòng tiến lại gần (20-40 cm)",
+        })
+        assert screen.progress_bar.value() == 0
+        assert "20 - 40 cm" in screen.challenge_banner.text()
+        assert "48.0 cm" in screen.status_label.text()
+
+        screen.stop_camera(wait_forever=True)
 
 
 

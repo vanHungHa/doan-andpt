@@ -19,6 +19,7 @@ from PySide6.QtGui import QImage
 from auth.face_engine import FaceEngine
 from auth.anti_spoof import AntiSpoofEngine, AntiSpoofState
 from auth.liveness import LivenessChallengeEngine, ChallengeState
+from auth.distance import FaceDistanceEstimator, DistanceStatus
 
 
 def open_webcam(camera_index: int = 0) -> cv2.VideoCapture:
@@ -82,6 +83,7 @@ class AuthCameraWorker(QThread):
         face_engine: FaceEngine,
         anti_spoof_engine: AntiSpoofEngine,
         liveness_engine: LivenessChallengeEngine,
+        distance_estimator: Optional[FaceDistanceEstimator] = None,
         camera_index: int = 0,
         parent=None,
     ):
@@ -89,6 +91,7 @@ class AuthCameraWorker(QThread):
         self.face_engine = face_engine
         self.anti_spoof_engine = anti_spoof_engine
         self.liveness_engine = liveness_engine
+        self.distance_estimator = distance_estimator or FaceDistanceEstimator()
         self.camera_index = camera_index
 
         self._state_lock = threading.Lock()
@@ -101,16 +104,21 @@ class AuthCameraWorker(QThread):
             self._paused = True
 
     def resume_auth(self) -> None:
-        """Resets Phase 1 Anti-Spoofing and resumes AI verification without reopening webcam."""
+        """Resets Phase 1 Anti-Spoofing & Distance and resumes AI verification without reopening webcam."""
         with self._state_lock:
             self.anti_spoof_engine.reset()
+            self.distance_estimator.reset()
             self._reset_pending = True
             self._paused = False
 
-    def stop(self) -> None:
-        """Requests clean thread exit and waits up to 2 seconds."""
+    def stop(self, wait_forever: bool = False) -> None:
+        """Requests clean thread exit and waits safely."""
         self.requestInterruption()
-        self.wait(2000)
+        if self.isRunning():
+            if wait_forever:
+                self.wait()
+            else:
+                self.wait(4000)
 
     def run(self) -> None:
         com_init = _init_com_for_thread()
@@ -182,6 +190,34 @@ class AuthCameraWorker(QThread):
                 for i in range(5):
                     lx, ly = int(face[4 + i * 2]), int(face[5 + i * 2])
                     cv2.circle(annotated, (lx, ly), 3, (0, 255, 255), -1)
+
+                # Distance check (valid range: 20.0 - 40.0 cm)
+                yaw_delta = self.liveness_engine.last_deltas[0] if phase == "ACTIVE_LIVENESS" else 0.0
+                dist_res = self.distance_estimator.estimate(face, frame.shape[1], yaw_delta=yaw_delta)
+                payload["distance"] = dist_res
+
+                dist_color = (0, 255, 0) if dist_res.is_valid else (0, 100, 255)
+                dist_tag = f"{dist_res.distance_cm:.1f} cm"
+                cv2.putText(
+                    annotated,
+                    dist_tag,
+                    (bx, max(22, by - 10)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.65,
+                    dist_color,
+                    2,
+                    cv2.LINE_AA,
+                )
+
+                if not dist_res.is_valid:
+                    cv2.rectangle(annotated, (bx, by), (bx + bw, by + bh), (0, 100, 255), 2)
+                    if phase == "ANTI_SPOOFING":
+                        self.anti_spoof_engine.reset()
+                    payload["status"] = "distance_invalid"
+                    payload["message"] = dist_res.message
+                    self.frame_ready.emit(bgr_to_qimage(annotated), payload)
+                    self._pace(t0)
+                    continue
 
                 # -----------------------------------------------------
                 # STAGE 1: PASSIVE ANTI-SPOOFING (MiniFASNetV2)
@@ -308,9 +344,13 @@ class RegisterCameraWorker(QThread):
         self.anti_spoof_engine = anti_spoof_engine
         self.camera_index = camera_index
 
-    def stop(self) -> None:
+    def stop(self, wait_forever: bool = False) -> None:
         self.requestInterruption()
-        self.wait(2000)
+        if self.isRunning():
+            if wait_forever:
+                self.wait()
+            else:
+                self.wait(4000)
 
     def run(self) -> None:
         com_init = _init_com_for_thread()

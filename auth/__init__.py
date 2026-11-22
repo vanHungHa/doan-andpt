@@ -4,6 +4,11 @@ from auth.anti_spoof import (
     AntiSpoofResult,
     AntiSpoofError,
 )
+from auth.distance import (
+    FaceDistanceEstimator,
+    DistanceStatus,
+    DistanceResult,
+)
 from auth.face_engine import (
     FaceEngine,
     FaceEngineError,
@@ -24,6 +29,9 @@ __all__ = [
     "AntiSpoofState",
     "AntiSpoofResult",
     "AntiSpoofError",
+    "FaceDistanceEstimator",
+    "DistanceStatus",
+    "DistanceResult",
     "FaceEngine",
     "FaceEngineError",
     "BiometricTokenExpiredError",

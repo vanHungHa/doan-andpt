@@ -69,8 +69,8 @@ class AntiSpoofEngine:
     def __init__(
         self,
         model_path: str = DEFAULT_MODEL_PATH,
-        real_threshold: float = 0.70,
-        fake_threshold: float = 0.80,
+        real_threshold: float = 0.85,
+        fake_threshold: float = 0.60,
         required_real_frames: int = 4,
         required_fake_frames: int = 5,
         ema_alpha: float = 0.55,

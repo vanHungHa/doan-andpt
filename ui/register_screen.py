@@ -54,6 +54,7 @@ class RegisterScreen(QWidget):
         self.cap: Optional[cv2.VideoCapture] = None
         self.camera_timer = QTimer(self)
         self._camera_worker: Optional[RegisterCameraWorker] = None
+        self._retiring_workers: list = []
 
         self._candidate_face_embedding: Optional[np.ndarray] = None
         self._temp_pin: str = ""
@@ -239,26 +240,41 @@ class RegisterScreen(QWidget):
             self.face_engine,
             anti_spoof_engine=self.anti_spoof_engine,
             camera_index=0,
-            parent=self,
+            parent=None,
         )
         worker.frame_ready.connect(self._on_worker_frame)
         worker.camera_error.connect(self._on_worker_error)
         self._camera_worker = worker
         worker.start()
 
-    def _stop_camera(self) -> None:
+    def _retire_worker(self, worker) -> None:
+        if worker in self._retiring_workers:
+            self._retiring_workers.remove(worker)
+        worker.deleteLater()
+
+    def _stop_camera(self, wait_forever: bool = False) -> None:
         self.camera_timer.stop()
         if self._camera_worker is not None:
+            worker = self._camera_worker
+            self._camera_worker = None
             try:
-                self._camera_worker.frame_ready.disconnect(self._on_worker_frame)
-                self._camera_worker.camera_error.disconnect(self._on_worker_error)
+                worker.frame_ready.disconnect(self._on_worker_frame)
+                worker.camera_error.disconnect(self._on_worker_error)
             except Exception:
                 pass
-            self._camera_worker.stop()
-            self._camera_worker = None
+            worker.stop(wait_forever=wait_forever)
+            if worker.isRunning():
+                self._retiring_workers.append(worker)
+                worker.finished.connect(lambda w=worker: self._retire_worker(w))
+            else:
+                worker.deleteLater()
         if self.cap is not None and self.cap.isOpened():
             self.cap.release()
             self.cap = None
+
+    def closeEvent(self, event) -> None:
+        self._stop_camera(wait_forever=True)
+        super().closeEvent(event)
 
     def _on_worker_error(self, message: str) -> None:
         self._stop_camera()

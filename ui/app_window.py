@@ -76,6 +76,7 @@ class MainWindow(QMainWindow):
         self.anti_spoof_engine = AntiSpoofEngine()
         self.playback_manager = MediaPlaybackManager()
         self.vault_service = VaultService(self.vault_data_dir, self.key_manager, self.db_manager)
+        self._is_closing: bool = False
 
         # Set auto-lock callback
         self.session_manager.set_on_lock_callback(self._on_session_locked)
@@ -165,9 +166,10 @@ class MainWindow(QMainWindow):
         # 3. Wipe and lock cryptographic keys in memory
         self.key_manager.lock()
 
-        # 4. Route back to Auth Screen and reset state
-        self.stack.setCurrentWidget(self.auth_screen)
-        self.auth_screen.reset_state()
+        # 4. Route back to Auth Screen and reset state (unless shutting down)
+        if not self._is_closing:
+            self.stack.setCurrentWidget(self.auth_screen)
+            self.auth_screen.reset_state()
 
     def lock_vault(self) -> None:
         """Immediate lock trigger from user."""
@@ -175,8 +177,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         """Guaranteed cleanup upon application exit."""
+        self._is_closing = True
         self.lock_vault()
-        self.auth_screen.stop_camera()
-        self.register_screen._stop_camera()
+        self.auth_screen.stop_camera(wait_forever=True)
+        self.register_screen._stop_camera(wait_forever=True)
         super().closeEvent(event)
 
