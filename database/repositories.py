@@ -99,6 +99,26 @@ class BiometricRepository:
 
         return profiles
 
+    def get_enrolled_encrypted_profiles(self) -> List[Dict[str, Any]]:
+        """
+        Loads enrolled profiles while KEEPING embeddings in their encrypted form
+        (encrypted_embedding BLOB). Decryption is deferred strictly to the
+        protected in-memory matching domain.
+        """
+        conn = self.db.get_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, user_label, encrypted_embedding, embedding_checksum FROM biometric_profiles")
+        rows = cursor.fetchall()
+        return [
+            {
+                "id": r[0],
+                "label": r[1],
+                "encrypted_embedding": r[2],
+                "embedding_checksum": r[3],
+            }
+            for r in rows
+        ]
+
     def has_enrolled_profiles(self) -> bool:
         conn = self.db.get_connection()
         cursor = conn.cursor()

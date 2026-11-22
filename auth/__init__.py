@@ -1,19 +1,38 @@
-from auth.face_engine import FaceEngine, FaceEngineError
+from auth.anti_spoof import (
+    AntiSpoofEngine,
+    AntiSpoofState,
+    AntiSpoofResult,
+    AntiSpoofError,
+)
+from auth.face_engine import (
+    FaceEngine,
+    FaceEngineError,
+    BiometricTokenExpiredError,
+    EncryptedBiometricToken,
+)
 from auth.liveness import (
     ChallengeType,
     ChallengeState,
     LivenessChallengeEngine,
     CHALLENGE_DESCRIPTIONS,
+    HeadPoseMetrics,
 )
 from auth.session import SessionManager
 
 __all__ = [
+    "AntiSpoofEngine",
+    "AntiSpoofState",
+    "AntiSpoofResult",
+    "AntiSpoofError",
     "FaceEngine",
     "FaceEngineError",
+    "BiometricTokenExpiredError",
+    "EncryptedBiometricToken",
     "ChallengeType",
     "ChallengeState",
     "LivenessChallengeEngine",
     "CHALLENGE_DESCRIPTIONS",
+    "HeadPoseMetrics",
     "SessionManager",
 ]
 

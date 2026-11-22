@@ -23,9 +23,12 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 
 from auth.face_engine import FaceEngine
+from auth.anti_spoof import AntiSpoofEngine, AntiSpoofState
 from crypto.key_manager import KeyManager
+from crypto.secure_memory import zero_memory
 from database.db_manager import DBManager
 from database.repositories import BiometricRepository
+from ui.camera_worker import RegisterCameraWorker
 
 
 class RegisterScreen(QWidget):
@@ -40,15 +43,17 @@ class RegisterScreen(QWidget):
         key_manager: KeyManager,
         db_manager: DBManager,
         parent: Optional[QWidget] = None,
+        anti_spoof_engine: Optional[AntiSpoofEngine] = None,
     ):
         super().__init__(parent)
         self.face_engine = face_engine
         self.key_manager = key_manager
         self.db_manager = db_manager
+        self.anti_spoof_engine = anti_spoof_engine
 
         self.cap: Optional[cv2.VideoCapture] = None
         self.camera_timer = QTimer(self)
-        self.camera_timer.timeout.connect(self._process_camera_frame)
+        self._camera_worker: Optional[RegisterCameraWorker] = None
 
         self._candidate_face_embedding: Optional[np.ndarray] = None
         self._temp_pin: str = ""
@@ -99,13 +104,49 @@ class RegisterScreen(QWidget):
         self.pin_input.setEchoMode(QLineEdit.Password)
         self.pin_input.setPlaceholderText("Nhập mã Master PIN (tối thiểu 6 ký tự)...")
         self.pin_input.setFixedHeight(42)
-        pin_layout.addWidget(self.pin_input)
+
+        self.pin_toggle_btn = QPushButton("👁")
+        self.pin_toggle_btn.setFixedSize(42, 42)
+        self.pin_toggle_btn.setToolTip("Hiện / Ẩn mã PIN")
+        self.pin_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.pin_toggle_btn.setStyleSheet(
+            "QPushButton { background-color: #1E293B; border: 1px solid #334155; border-radius: 6px; font-size: 16px; }"
+            "QPushButton:hover { background-color: #334155; border-color: #38BDF8; }"
+        )
+        self.pin_toggle_btn.setCheckable(True)
+        self.pin_toggle_btn.toggled.connect(
+            lambda v: self._toggle_visibility(self.pin_input, self.pin_toggle_btn, v)
+        )
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(6)
+        row1.addWidget(self.pin_input)
+        row1.addWidget(self.pin_toggle_btn)
+        pin_layout.addLayout(row1)
 
         self.pin_confirm = QLineEdit()
         self.pin_confirm.setEchoMode(QLineEdit.Password)
         self.pin_confirm.setPlaceholderText("Nhập lại mã Master PIN để xác nhận...")
         self.pin_confirm.setFixedHeight(42)
-        pin_layout.addWidget(self.pin_confirm)
+
+        self.pin_confirm_toggle_btn = QPushButton("👁")
+        self.pin_confirm_toggle_btn.setFixedSize(42, 42)
+        self.pin_confirm_toggle_btn.setToolTip("Hiện / Ẩn mã PIN xác nhận")
+        self.pin_confirm_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.pin_confirm_toggle_btn.setStyleSheet(
+            "QPushButton { background-color: #1E293B; border: 1px solid #334155; border-radius: 6px; font-size: 16px; }"
+            "QPushButton:hover { background-color: #334155; border-color: #38BDF8; }"
+        )
+        self.pin_confirm_toggle_btn.setCheckable(True)
+        self.pin_confirm_toggle_btn.toggled.connect(
+            lambda v: self._toggle_visibility(self.pin_confirm, self.pin_confirm_toggle_btn, v)
+        )
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        row2.addWidget(self.pin_confirm)
+        row2.addWidget(self.pin_confirm_toggle_btn)
+        pin_layout.addLayout(row2)
 
         self.pin_error = QLabel("")
         self.pin_error.setStyleSheet("color: #EF4444; font-size: 12px;")
@@ -157,6 +198,14 @@ class RegisterScreen(QWidget):
         card_layout.addWidget(self.stack)
         main_layout.addWidget(card, alignment=Qt.AlignCenter)
 
+    def _toggle_visibility(self, line_edit: QLineEdit, btn: QPushButton, visible: bool) -> None:
+        if visible:
+            line_edit.setEchoMode(QLineEdit.Normal)
+            btn.setText("🔒")
+        else:
+            line_edit.setEchoMode(QLineEdit.Password)
+            btn.setText("👁")
+
     def _validate_and_proceed_to_face(self) -> None:
         p1 = self.pin_input.text().strip()
         p2 = self.pin_confirm.text().strip()
@@ -180,69 +229,51 @@ class RegisterScreen(QWidget):
         self.stack.setCurrentIndex(0)
 
     def _start_camera(self) -> None:
-        if self.cap is None or not self.cap.isOpened():
-            self.cap = cv2.VideoCapture(0)
+        self._stop_camera()
+        self.video_label.setText("Đang kết nối Camera...")
+        self.capture_btn.setEnabled(False)
+        if self.anti_spoof_engine is not None:
+            self.anti_spoof_engine.reset()
 
-        if not self.cap.isOpened():
-            self.video_label.setText("⚠️ Không thể mở Webcam để đăng ký khuôn mặt.")
-            return
-
-        self.camera_timer.start(33)
+        worker = RegisterCameraWorker(
+            self.face_engine,
+            anti_spoof_engine=self.anti_spoof_engine,
+            camera_index=0,
+            parent=self,
+        )
+        worker.frame_ready.connect(self._on_worker_frame)
+        worker.camera_error.connect(self._on_worker_error)
+        self._camera_worker = worker
+        worker.start()
 
     def _stop_camera(self) -> None:
         self.camera_timer.stop()
+        if self._camera_worker is not None:
+            try:
+                self._camera_worker.frame_ready.disconnect(self._on_worker_frame)
+                self._camera_worker.camera_error.disconnect(self._on_worker_error)
+            except Exception:
+                pass
+            self._camera_worker.stop()
+            self._camera_worker = None
         if self.cap is not None and self.cap.isOpened():
             self.cap.release()
             self.cap = None
 
-    def _process_camera_frame(self) -> None:
-        if self.cap is None or not self.cap.isOpened():
-            return
+    def _on_worker_error(self, message: str) -> None:
+        self._stop_camera()
+        self.video_label.setText(message)
 
-        ret, frame = self.cap.read()
-        if not ret or frame is None:
-            return
-
-        frame = cv2.flip(frame, 1)
-        h, w = frame.shape[:2]
-
-        face = self.face_engine.extract_largest_face(frame)
-
-        annotated_frame = frame.copy()
-        is_good_face = False
-
-        if face is not None:
-            bx, by, bw, bh = int(face[0]), int(face[1]), int(face[2]), int(face[3])
-            score = float(face[14])
-
-            # Validation: face must be sufficiently large and high confidence
-            if bw >= 100 and bh >= 100 and score >= 0.88:
-                is_good_face = True
-                cv2.rectangle(annotated_frame, (bx, by), (bx + bw, by + bh), (0, 255, 0), 2)
-                # Store embedding
-                try:
-                    self._candidate_face_embedding = self.face_engine.extract_embedding(frame, face)
-                except Exception:
-                    is_good_face = False
-            else:
-                cv2.rectangle(annotated_frame, (bx, by), (bx + bw, by + bh), (0, 165, 255), 2)
-
-            for i in range(5):
-                lx, ly = int(face[4 + i * 2]), int(face[5 + i * 2])
-                cv2.circle(annotated_frame, (lx, ly), 3, (0, 255, 255), -1)
-
-        rgb_frame = cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB)
-        qimg = QImage(rgb_frame.data, w, h, 3 * w, QImage.Format_RGB888)
+    def _on_worker_frame(self, qimg: QImage, payload: dict) -> None:
         self.video_label.setPixmap(QPixmap.fromImage(qimg).scaled(
-            self.video_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+            self.video_label.size(), Qt.KeepAspectRatio, Qt.FastTransformation
         ))
 
-        if is_good_face:
-            self.capture_status.setText("✅ Vị trí khuôn mặt rất tốt! Nhấn nút bên dưới để hoàn tất.")
-            self.capture_btn.setEnabled(True)
-        else:
-            self.capture_status.setText("Hãy tiến lại gần camera và giữ khuôn mặt thẳng vào giữa khung hình")
-            self.capture_btn.setEnabled(False)
+        if payload.get("embedding") is not None:
+            self._candidate_face_embedding = payload["embedding"]
+
+        self.capture_status.setText(payload.get("status_msg", ""))
+        self.capture_btn.setEnabled(bool(payload.get("is_good_face", False)))
 
     def _finalize_enrollment(self) -> None:
         if self._candidate_face_embedding is None:
@@ -262,10 +293,14 @@ class RegisterScreen(QWidget):
             if not self.db_manager.is_connected:
                 self.db_manager.connect(self.key_manager.db_key_hex)
 
-            # 3. Encrypt and save biometric embedding
+            # 3. Encrypt and save biometric embedding, then wipe memory
             bio_repo = BiometricRepository(self.db_manager)
-            embedding_bytes = self._candidate_face_embedding.tobytes()
-            bio_repo.save_embedding("Chủ sở hữu", embedding_bytes, self.key_manager.bio_key)
+            raw_bytes = bytearray(self._candidate_face_embedding.tobytes())
+            self._candidate_face_embedding.fill(0.0)
+            self._candidate_face_embedding = None
+
+            bio_repo.save_embedding("Chủ sở hữu", bytes(raw_bytes), self.key_manager.bio_key)
+            zero_memory(raw_bytes)
 
             QMessageBox.information(
                 self,

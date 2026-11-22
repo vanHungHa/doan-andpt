@@ -6,6 +6,8 @@ import os
 import tempfile
 import pytest
 
+from unittest import mock
+import win32crypt
 from crypto.key_manager import KeyManager, KeyManagerError, VaultLockedError
 from crypto.file_cipher import FileCipher, TamperedDataError, InvalidFileFormatError
 
@@ -155,4 +157,74 @@ def test_file_cipher_wrong_kek():
         # Attempt to decrypt with wrong KEK -> should fail at DEK unwrap
         with pytest.raises(KeyManagerError):
             FileCipher.decrypt_to_file(enc_file, kek2, dec_file)
+
+
+def test_dual_slot_v2_pin_unlock_without_dpapi():
+    """Verify that Master PIN can unlock V2 key envelope even when DPAPI completely fails."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        key_store = os.path.join(tmpdir, "vault.keys")
+        km = KeyManager(key_store)
+
+        # Initialize writes V2 envelope
+        km.initialize_vault(master_pin="EmergencyPin999!")
+        original_kek = km.kek
+        km.lock()
+
+        # Simulate foreign machine or DPAPI failure
+        with mock.patch("win32crypt.CryptUnprotectData", side_effect=Exception("DPAPI inaccessible")):
+            # DPAPI unlock fails
+            with pytest.raises(KeyManagerError):
+                km.unlock_with_dpapi()
+
+            # PIN unlock MUST succeed without DPAPI
+            assert km.verify_and_unlock_with_pin("WrongPin") is False
+            assert not km.is_unlocked
+
+            assert km.verify_and_unlock_with_pin("EmergencyPin999!") is True
+            assert km.is_unlocked
+            assert km.kek == original_kek
+
+
+def test_v1_to_v2_migration_and_compatibility():
+    """Verify that legacy V1 keystores can still unlock via DPAPI & PIN, and auto-upgrade to V2."""
+    import struct
+    import hmac
+    import hashlib
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        key_store = os.path.join(tmpdir, "vault_v1.keys")
+        km = KeyManager(key_store)
+
+        # Craft a valid legacy V1 key envelope
+        mk = os.urandom(32)
+        pin_salt = os.urandom(16)
+        pin_hash = hashlib.pbkdf2_hmac("sha256", b"LegacyPin123!", pin_salt, 200_000)
+        mk_tag = hmac.new(pin_hash, mk, hashlib.sha256).digest()
+        payload = mk + pin_salt + pin_hash + mk_tag
+
+        dpapi_blob = win32crypt.CryptProtectData(
+            payload, "PrivateVaultMasterKey", None, None, None, 0
+        )
+        with open(key_store, "wb") as f:
+            f.write(KeyManager.KEY_FILE_MAGIC_V1)
+            f.write(struct.pack(">I", len(dpapi_blob)))
+            f.write(dpapi_blob)
+
+        # Test DPAPI unlock on V1
+        assert km.unlock_with_dpapi() is True
+        assert km.is_unlocked
+        km.lock()
+
+        # Test PIN unlock on V1 and check auto-upgrade
+        with open(key_store, "rb") as f:
+            assert f.read(8) == KeyManager.KEY_FILE_MAGIC_V1
+
+        assert km.verify_and_unlock_with_pin("WrongPin") is False
+        assert km.verify_and_unlock_with_pin("LegacyPin123!") is True
+        assert km.is_unlocked
+
+        # Check that file has now been upgraded to V2
+        with open(key_store, "rb") as f:
+            assert f.read(8) == KeyManager.KEY_FILE_MAGIC_V2
+
 
