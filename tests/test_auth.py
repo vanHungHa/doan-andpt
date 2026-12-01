@@ -454,15 +454,15 @@ def test_session_manager_idle_timeout():
     assert not sm.is_authenticated
 
 
-def test_face_distance_estimator_range_20_to_40_cm():
-    """Verifies pinhole distance estimation accepts [20, 40] cm and rejects <20 or >40 cm."""
+def test_face_distance_estimator_min_25cm_no_max():
+    """Verifies pinhole distance estimation requires >= 25 cm and has no upper distance limit."""
     from auth.distance import FaceDistanceEstimator, DistanceStatus
 
     est = FaceDistanceEstimator(ema_alpha=1.0)  # instant response for unit test
     frame_w = 640
 
     # At 640px width (f_x = 520), IPD=6.3cm:
-    # ~30 cm -> eye_dist ~ 109.2 px
+    # ~30 cm -> eye_dist ~ 109.2 px (VALID)
     face_30cm = BASE_FACE.copy()
     face_30cm[4], face_30cm[6] = 265.4, 374.6
     res_ok = est.estimate(face_30cm, frame_w)
@@ -470,18 +470,18 @@ def test_face_distance_estimator_range_20_to_40_cm():
     assert res_ok.status == DistanceStatus.VALID
     assert 29.0 <= res_ok.distance_cm <= 31.0
 
-    # Too close: ~15 cm -> eye_dist ~ 218.4 px (< 20 cm)
-    face_15cm = BASE_FACE.copy()
-    face_15cm[4], face_15cm[6] = 210.8, 429.2
-    res_close = est.estimate(face_15cm, frame_w)
+    # Too close: ~20 cm -> eye_dist ~ 163.8 px (< 25 cm)
+    face_20cm = BASE_FACE.copy()
+    face_20cm[4], face_20cm[6] = 238.1, 401.9
+    res_close = est.estimate(face_20cm, frame_w)
     assert res_close.is_valid is False
     assert res_close.status == DistanceStatus.TOO_CLOSE
-    assert res_close.distance_cm < 20.0
+    assert res_close.distance_cm < 25.0
 
-    # Too far: ~50 cm -> eye_dist ~ 65.5 px (> 40 cm)
-    face_50cm = BASE_FACE.copy()
-    face_50cm[4], face_50cm[6] = 287.2, 352.7
-    res_far = est.estimate(face_50cm, frame_w)
-    assert res_far.is_valid is False
-    assert res_far.status == DistanceStatus.TOO_FAR
-    assert res_far.distance_cm > 40.0
+    # Far distance: ~60 cm -> eye_dist ~ 54.6 px (still VALID, no upper limit)
+    face_60cm = BASE_FACE.copy()
+    face_60cm[4], face_60cm[6] = 292.7, 347.3
+    res_far = est.estimate(face_60cm, frame_w)
+    assert res_far.is_valid is True
+    assert res_far.status == DistanceStatus.VALID
+    assert res_far.distance_cm > 55.0
