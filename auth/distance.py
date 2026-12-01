@@ -2,7 +2,7 @@
 Camera-to-Face Distance Estimation Module.
 Estimates real-world distance (cm) using the pinhole camera model and
 average human inter-pupillary distance (IPD = 6.3 cm) from YuNet eye landmarks.
-Enforces the valid authentication zone [20.0 cm, 40.0 cm].
+Enforces minimum distance >= 25.0 cm (no maximum distance limit by default).
 """
 from __future__ import annotations
 
@@ -15,9 +15,9 @@ import numpy as np
 
 
 class DistanceStatus(enum.Enum):
-    VALID = "VALID"          # Within [20.0, 40.0] cm
-    TOO_CLOSE = "TOO_CLOSE"  # < 20.0 cm
-    TOO_FAR = "TOO_FAR"      # > 40.0 cm
+    VALID = "VALID"          # >= 25.0 cm (and <= max_cm if configured)
+    TOO_CLOSE = "TOO_CLOSE"  # < 25.0 cm
+    TOO_FAR = "TOO_FAR"      # > max_cm (if max_cm is configured)
     UNKNOWN = "UNKNOWN"      # No face / invalid eye distance
 
 
@@ -37,15 +37,15 @@ class FaceDistanceEstimator:
     where focal_px scales proportionally to frame_width (default ratio 0.8125,
     corresponding to ~63-66 deg horizontal FOV standard laptop webcams).
     """
-    MIN_DISTANCE_CM = 30.0
-    MAX_DISTANCE_CM = 50.0
+    MIN_DISTANCE_CM = 25.0
+    MAX_DISTANCE_CM: Optional[float] = None
     AVERAGE_IPD_CM = 6.3
     DEFAULT_FOCAL_RATIO = 0.8125  # ~520 px at 640 px frame width
 
     def __init__(
         self,
         min_cm: float = MIN_DISTANCE_CM,
-        max_cm: float = MAX_DISTANCE_CM,
+        max_cm: Optional[float] = MAX_DISTANCE_CM,
         ipd_cm: float = AVERAGE_IPD_CM,
         focal_ratio: float = DEFAULT_FOCAL_RATIO,
         ema_alpha: float = 0.35,
@@ -117,15 +117,20 @@ class FaceDistanceEstimator:
             dist_cm = self._smoothed_cm
 
             if dist_cm < self.min_cm:
+                range_hint = (
+                    f"{self.min_cm:.0f}-{self.max_cm:.0f} cm"
+                    if self.max_cm is not None
+                    else f"tối thiểu {self.min_cm:.0f} cm"
+                )
                 return DistanceResult(
                     distance_cm=dist_cm,
                     raw_distance_cm=raw_cm,
                     status=DistanceStatus.TOO_CLOSE,
                     is_valid=False,
-                    message=f"Quá gần camera ({dist_cm:.1f} cm). Vui lòng lùi lại ({self.min_cm:.0f}-{self.max_cm:.0f} cm)",
+                    message=f"Quá gần camera ({dist_cm:.1f} cm). Vui lòng lùi lại ({range_hint})",
                 )
 
-            if dist_cm > self.max_cm:
+            if self.max_cm is not None and dist_cm > self.max_cm:
                 return DistanceResult(
                     distance_cm=dist_cm,
                     raw_distance_cm=raw_cm,

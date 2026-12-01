@@ -367,13 +367,13 @@ class AuthScreen(QWidget):
 
         if status == "no_face":
             self.challenge_banner.setText("Không tìm thấy khuôn mặt trong khung hình")
-            self.status_label.setText("Hướng khuôn mặt vào giữa khung hình (cách camera 20-40 cm)")
+            self.status_label.setText("Hướng khuôn mặt vào giữa khung hình (cách camera tối thiểu 25 cm)")
             return
 
         if status == "distance_invalid":
-            msg = payload.get("message", "Khoảng cách không hợp lệ (yêu cầu 20-40 cm)")
+            msg = payload.get("message", "Khoảng cách không hợp lệ (yêu cầu tối thiểu 25 cm)")
             self.progress_bar.setValue(0)
-            self.challenge_banner.setText("📏 ĐIỀU CHỈNH KHOẢNG CÁCH (20 - 40 cm)")
+            self.challenge_banner.setText("📏 ĐIỀU CHỈNH KHOẢNG CÁCH (>= 25 cm)")
             self.challenge_banner.setStyleSheet(
                 "background-color: #78350F; color: #FCD34D; font-weight: bold; font-size: 14px; "
                 "padding: 10px; border-radius: 8px; border: 1px solid #D97706;"
@@ -419,7 +419,7 @@ class AuthScreen(QWidget):
             self.challenge_banner.setText(prompt)
             self.progress_bar.setValue(telemetry.get("progress_pct", 0))
             if dist_res:
-                self.status_label.setText(f"Thực hiện thử thách{dist_info} (hợp lệ: 20-40 cm)")
+                self.status_label.setText(f"Thực hiện thử thách{dist_info} (tối thiểu: 25 cm)")
 
             if state in (ChallengeState.ACTION_DETECTED, ChallengeState.HOLDING_ACTION):
                 self.challenge_banner.setStyleSheet(
