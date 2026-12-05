@@ -312,4 +312,35 @@ def test_legacy_v2_upgrade_to_v3_password_preserves_kek():
             assert km.kek == original_kek
 
 
+def test_change_fallback_password_verification_and_kek_preservation():
+    """Verify change_fallback_password requires valid current password and keeps session intact."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        km = KeyManager(os.path.join(tmpdir, "vault.keys"))
+        km.initialize_vault("InitialPwd1!")
+        original_kek = km.kek
+
+        # Wrong current password fails and keeps vault unlocked
+        with pytest.raises(KeyManagerError):
+            km.change_fallback_password("WrongPwd1!", "UpdatedPwd2!")
+        assert km.is_unlocked
+
+        # Weak new password fails
+        with pytest.raises(KeyManagerError):
+            km.change_fallback_password("InitialPwd1!", "weak")
+
+        # Same password rejected
+        with pytest.raises(KeyManagerError):
+            km.change_fallback_password("InitialPwd1!", "InitialPwd1!")
+
+        # Valid change preserves KEK and active unlocked state
+        km.change_fallback_password("InitialPwd1!", "UpdatedPwd2!")
+        assert km.is_unlocked
+        assert km.kek == original_kek
+
+        km.lock()
+        assert km.verify_and_unlock_with_password("InitialPwd1!") is False
+        assert km.verify_and_unlock_with_password("UpdatedPwd2!") is True
+        assert km.kek == original_kek
+
+
 

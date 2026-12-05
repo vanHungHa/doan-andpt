@@ -268,6 +268,105 @@ class KeyManager:
             self.lock()
             raise KeyManagerError(f"Failed to unlock vault via DPAPI: {str(e)}") from e
 
+    def _extract_mk_with_password(self, entered_password: str) -> tuple[Optional[bytes], bytes]:
+        """
+        Verifies entered_password against the key store and returns (mk, magic) without
+        mutating unlocked session state, or (None, b"") if password is incorrect.
+        """
+        with open(self.key_store_path, "rb") as f:
+            magic = f.read(8)
+
+        if magic in (self.KEY_FILE_MAGIC_V2, self.KEY_FILE_MAGIC_V3):
+            with open(self.key_store_path, "rb") as f:
+                f.seek(8)
+                blob_len = struct.unpack(">I", f.read(4))[0]
+                f.seek(blob_len, os.SEEK_CUR)  # Skip DPAPI blob, Slot 2 is independent!
+                salt = f.read(16)
+                iv = f.read(12)
+                enc_len = struct.unpack(">I", f.read(4))[0]
+                enc_mk = f.read(enc_len)
+                verifier = f.read(32)
+
+            verifier_msg = b"PVLT_PWD_VERIFIER" if magic == self.KEY_FILE_MAGIC_V3 else b"PVLT_PIN_VERIFIER"
+            aad = b"PVLT_PWD_V3" if magic == self.KEY_FILE_MAGIC_V3 else b"PVLT_PIN_V2"
+
+            kek = self.hash_password(entered_password, salt)
+            expected_verifier = hmac.new(kek, verifier_msg, hashlib.sha256).digest()
+            if not hmac.compare_digest(verifier, expected_verifier):
+                return None, magic
+
+            aesgcm = AESGCM(kek)
+            try:
+                mk = aesgcm.decrypt(iv, enc_mk, aad)
+            except Exception:
+                return None, magic
+
+            if len(mk) != 32:
+                return None, magic
+            return mk, magic
+
+        elif magic == self.KEY_FILE_MAGIC_V1:
+            with open(self.key_store_path, "rb") as f:
+                f.seek(8)
+                blob_len = struct.unpack(">I", f.read(4))[0]
+                dpapi_blob = f.read(blob_len)
+
+            _, decrypted_payload = win32crypt.CryptUnprotectData(
+                dpapi_blob, None, None, None, 0
+            )
+            mk = decrypted_payload[0:32]
+            pin_salt = decrypted_payload[32:48]
+            stored_pin_hash = decrypted_payload[48:80]
+            mk_tag = decrypted_payload[80:112]
+
+            computed_hash = self.hash_password(entered_password, pin_salt)
+            if not hmac.compare_digest(stored_pin_hash, computed_hash):
+                return None, magic
+
+            expected_tag = hmac.new(computed_hash, mk, hashlib.sha256).digest()
+            if not hmac.compare_digest(mk_tag, expected_tag):
+                raise KeyManagerError("Master key integrity mismatch.")
+
+            return mk, magic
+
+        else:
+            raise KeyManagerError("Invalid or corrupted key store file header.")
+
+    def verify_password(self, entered_password: str) -> bool:
+        """
+        Checks whether entered_password matches the stored vault secret
+        without modifying the current lock/unlock session state.
+        """
+        if not self.is_initialized():
+            raise KeyManagerError("Vault is not initialized.")
+        try:
+            mk, _ = self._extract_mk_with_password(entered_password)
+            return mk is not None
+        except KeyManagerError:
+            raise
+        except Exception:
+            return False
+
+    def change_fallback_password(self, current_password: str, new_password: str) -> None:
+        """
+        Verifies current_password and updates the vault's fallback secret to new_password
+        while preserving the Master Key, database, and encrypted media.
+        """
+        if not self.is_initialized():
+            raise KeyManagerError("Vault is not initialized.")
+
+        if not self.verify_password(current_password):
+            raise KeyManagerError("Mật khẩu hiện tại không chính xác!")
+
+        valid, err = validate_password_policy(new_password)
+        if not valid:
+            raise KeyManagerError(err)
+
+        if new_password == current_password:
+            raise KeyManagerError("Mật khẩu mới phải khác mật khẩu hiện tại.")
+
+        self.set_fallback_password(new_password, current_secret=current_password)
+
     def verify_and_unlock_with_password(self, entered_password: str) -> bool:
         """
         Fallback unlock using Master Password (or legacy PIN).
@@ -277,71 +376,17 @@ class KeyManager:
             raise KeyManagerError("Vault is not initialized.")
 
         try:
-            with open(self.key_store_path, "rb") as f:
-                magic = f.read(8)
+            mk, magic = self._extract_mk_with_password(entered_password)
+            if mk is None:
+                return False
 
-            if magic in (self.KEY_FILE_MAGIC_V2, self.KEY_FILE_MAGIC_V3):
-                with open(self.key_store_path, "rb") as f:
-                    f.seek(8)
-                    blob_len = struct.unpack(">I", f.read(4))[0]
-                    f.seek(blob_len, os.SEEK_CUR)  # Skip DPAPI blob, Slot 2 is independent!
-                    salt = f.read(16)
-                    iv = f.read(12)
-                    enc_len = struct.unpack(">I", f.read(4))[0]
-                    enc_mk = f.read(enc_len)
-                    verifier = f.read(32)
-
-                verifier_msg = b"PVLT_PWD_VERIFIER" if magic == self.KEY_FILE_MAGIC_V3 else b"PVLT_PIN_VERIFIER"
-                aad = b"PVLT_PWD_V3" if magic == self.KEY_FILE_MAGIC_V3 else b"PVLT_PIN_V2"
-
-                kek = self.hash_password(entered_password, salt)
-                expected_verifier = hmac.new(kek, verifier_msg, hashlib.sha256).digest()
-                if not hmac.compare_digest(verifier, expected_verifier):
-                    return False
-
-                aesgcm = AESGCM(kek)
-                try:
-                    mk = aesgcm.decrypt(iv, enc_mk, aad)
-                except Exception:
-                    return False
-
-                if len(mk) != 32:
-                    return False
-
-                self._load_keys(mk)
-                return True
-
-            elif magic == self.KEY_FILE_MAGIC_V1:
-                with open(self.key_store_path, "rb") as f:
-                    f.seek(8)
-                    blob_len = struct.unpack(">I", f.read(4))[0]
-                    dpapi_blob = f.read(blob_len)
-
-                _, decrypted_payload = win32crypt.CryptUnprotectData(
-                    dpapi_blob, None, None, None, 0
-                )
-                mk = decrypted_payload[0:32]
-                pin_salt = decrypted_payload[32:48]
-                stored_pin_hash = decrypted_payload[48:80]
-                mk_tag = decrypted_payload[80:112]
-
-                computed_hash = self.hash_password(entered_password, pin_salt)
-                if not hmac.compare_digest(stored_pin_hash, computed_hash):
-                    return False
-
-                expected_tag = hmac.new(computed_hash, mk, hashlib.sha256).digest()
-                if not hmac.compare_digest(mk_tag, expected_tag):
-                    raise KeyManagerError("Master key integrity mismatch.")
-
-                self._load_keys(mk)
+            self._load_keys(mk)
+            if magic == self.KEY_FILE_MAGIC_V1:
                 try:
                     self._upgrade_v1_to_v2(mk, entered_password)
                 except Exception:
                     pass
-                return True
-
-            else:
-                raise KeyManagerError("Invalid or corrupted key store file header.")
+            return True
 
         except KeyManagerError:
             raise

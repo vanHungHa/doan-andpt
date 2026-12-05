@@ -23,13 +23,13 @@ from PySide6.QtWidgets import (
     QTextEdit,
     QFrame,
 )
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal, QSize
 from PySide6.QtGui import QImage, QPixmap
 
 from auth.anti_spoof import AntiSpoofEngine
 from auth.face_engine import FaceEngine
 from auth.session import SessionManager
-from crypto.key_manager import KeyManager
+from crypto.key_manager import KeyManager, KeyManagerError, validate_password_policy
 from crypto.secure_memory import zero_memory
 from database.db_manager import DBManager
 from database.repositories import (
@@ -38,6 +38,9 @@ from database.repositories import (
     BiometricRepository,
 )
 from ui.camera_worker import RegisterCameraWorker
+from ui.icon_helper import get_ui_icon
+from ui.register_screen import _create_password_input_row, _refresh_toggle_btn_icon, PASSWORD_POLICY_HINT
+from ui.styles import get_theme_palette, normalize_theme
 
 
 class ReEnrollFaceDialog(QDialog):
@@ -53,37 +56,37 @@ class ReEnrollFaceDialog(QDialog):
         db_manager: DBManager,
         anti_spoof_engine: Optional[AntiSpoofEngine] = None,
         parent: Optional[QWidget] = None,
+        theme: str = "dark",
     ):
         super().__init__(parent)
         self.face_engine = face_engine
         self.key_manager = key_manager
         self.db_manager = db_manager
         self.anti_spoof_engine = anti_spoof_engine
+        self._theme = normalize_theme(theme)
 
         self._camera_worker: Optional[RegisterCameraWorker] = None
         self._retiring_workers: list = []
         self._candidate_face_embedding: Optional[np.ndarray] = None
 
-        self.setWindowTitle("Thu nhận & Tạo lại dữ liệu khuôn mặt mới")
-        self.setFixedSize(560, 560)
+        self.setWindowTitle("Đổi khuôn mặt")
+        self.setFixedSize(540, 520)
         self._init_ui()
 
     def _init_ui(self) -> None:
+        p = get_theme_palette(self._theme)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 20, 24, 20)
         layout.setSpacing(12)
 
-        title = QLabel("THU NHẬN KHUÔN MẶT MỚI")
+        title = QLabel("ĐỔI KHUÔN MẶT")
         title.setObjectName("headerTitle")
         title.setAlignment(Qt.AlignCenter)
         layout.addWidget(title)
 
-        desc = QLabel(
-            "Nhìn thẳng vào camera trong điều kiện đủ ánh sáng (cách tối thiểu 25 cm). "
-            "Dữ liệu mới sẽ được mã hóa AES-256-GCM và thay thế dữ liệu khuôn mặt cũ."
-        )
+        desc = QLabel("Nhìn thẳng vào camera (cách tối thiểu 25 cm).")
+        desc.setObjectName("mutedText")
         desc.setWordWrap(True)
-        desc.setStyleSheet("color: #94A3B8; font-size: 12px;")
         desc.setAlignment(Qt.AlignCenter)
         layout.addWidget(desc)
 
@@ -94,20 +97,24 @@ class ReEnrollFaceDialog(QDialog):
         layout.addWidget(self.video_label, alignment=Qt.AlignCenter)
 
         self.capture_status = QLabel("Đang chuẩn bị camera...")
-        self.capture_status.setStyleSheet("color: #38BDF8; font-size: 13px; font-weight: 500;")
+        self.capture_status.setObjectName("accentText")
         self.capture_status.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.capture_status)
 
         btn_row = QHBoxLayout()
-        self.save_face_btn = QPushButton("✅ Lưu dữ liệu khuôn mặt mới")
+        self.save_face_btn = QPushButton("Lưu khuôn mặt")
         self.save_face_btn.setObjectName("primaryBtn")
         self.save_face_btn.setFixedHeight(40)
+        self.save_face_btn.setIcon(get_ui_icon("check", color="#FFFFFF", size=17))
+        self.save_face_btn.setIconSize(QSize(17, 17))
         self.save_face_btn.setEnabled(False)
         self.save_face_btn.clicked.connect(self._save_new_face)
         btn_row.addWidget(self.save_face_btn)
 
         self.cancel_btn = QPushButton("Hủy")
         self.cancel_btn.setFixedHeight(40)
+        self.cancel_btn.setIcon(get_ui_icon("x", color=p["icon"], size=17))
+        self.cancel_btn.setIconSize(QSize(17, 17))
         self.cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(self.cancel_btn)
         layout.addLayout(btn_row)
@@ -206,9 +213,8 @@ class ReEnrollFaceDialog(QDialog):
 
             QMessageBox.information(
                 self,
-                "Thành công",
-                "Đã thu nhận và cập nhật dữ liệu khuôn mặt mới thành công!\n"
-                "Lần mở khóa tiếp theo sẽ sử dụng dữ liệu khuôn mặt này.",
+                "Hoàn tất",
+                "Đã cập nhật khuôn mặt mới!",
             )
             self.accept()
         except Exception as e:
@@ -229,10 +235,136 @@ class ReEnrollFaceDialog(QDialog):
         super().closeEvent(event)
 
 
+class ChangePasswordDialog(QDialog):
+    """
+    Modal dialog allowing the user to change their fallback password
+    after verifying their current password.
+    """
+
+    def __init__(
+        self,
+        key_manager: KeyManager,
+        db_manager: DBManager,
+        parent: Optional[QWidget] = None,
+        theme: str = "dark",
+    ):
+        super().__init__(parent)
+        self.key_manager = key_manager
+        self.db_manager = db_manager
+        self._theme = normalize_theme(theme)
+
+        self.setWindowTitle("Đổi mật khẩu")
+        self.setFixedSize(460, 390)
+        self._init_ui()
+
+    def _init_ui(self) -> None:
+        p = get_theme_palette(self._theme)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(12)
+
+        title = QLabel("ĐỔI MẬT KHẨU")
+        title.setObjectName("headerTitle")
+        title.setAlignment(Qt.AlignCenter)
+        layout.addWidget(title)
+
+        hint = QLabel(PASSWORD_POLICY_HINT)
+        hint.setObjectName("mutedText")
+        hint.setWordWrap(True)
+        hint.setAlignment(Qt.AlignCenter)
+        layout.addWidget(hint)
+
+        self.current_pwd_input, self._curr_toggle, row_curr = _create_password_input_row(
+            "Mật khẩu hiện tại...",
+            "Hiện / Ẩn mật khẩu hiện tại",
+            theme=self._theme,
+        )
+        layout.addLayout(row_curr)
+
+        self.new_pwd_input, self._new_toggle, row_new = _create_password_input_row(
+            "Mật khẩu mới...",
+            "Hiện / Ẩn mật khẩu mới",
+            theme=self._theme,
+        )
+        layout.addLayout(row_new)
+
+        self.confirm_pwd_input, self._conf_toggle, row_conf = _create_password_input_row(
+            "Nhập lại mật khẩu mới...",
+            "Hiện / Ẩn xác nhận mật khẩu",
+            theme=self._theme,
+        )
+        self.confirm_pwd_input.returnPressed.connect(self._handle_save)
+        layout.addLayout(row_conf)
+
+        self.error_label = QLabel("")
+        self.error_label.setObjectName("errorText")
+        self.error_label.setWordWrap(True)
+        self.error_label.setAlignment(Qt.AlignCenter)
+        layout.addWidget(self.error_label)
+
+        btn_row = QHBoxLayout()
+        self.save_pwd_btn = QPushButton("Lưu mật khẩu")
+        self.save_pwd_btn.setObjectName("primaryBtn")
+        self.save_pwd_btn.setFixedHeight(38)
+        self.save_pwd_btn.setIcon(get_ui_icon("check", color="#FFFFFF", size=17))
+        self.save_pwd_btn.setIconSize(QSize(17, 17))
+        self.save_pwd_btn.clicked.connect(self._handle_save)
+        btn_row.addWidget(self.save_pwd_btn)
+
+        self.cancel_btn = QPushButton("Hủy")
+        self.cancel_btn.setFixedHeight(38)
+        self.cancel_btn.setIcon(get_ui_icon("x", color=p["icon"], size=17))
+        self.cancel_btn.setIconSize(QSize(17, 17))
+        self.cancel_btn.clicked.connect(self.reject)
+        btn_row.addWidget(self.cancel_btn)
+        layout.addLayout(btn_row)
+
+    def _handle_save(self) -> None:
+        curr = self.current_pwd_input.text()
+        new_pwd = self.new_pwd_input.text()
+        conf = self.confirm_pwd_input.text()
+
+        if not curr:
+            self.error_label.setText("Vui lòng nhập mật khẩu hiện tại.")
+            return
+
+        valid, err_msg = validate_password_policy(new_pwd)
+        if not valid:
+            self.error_label.setText(err_msg)
+            return
+
+        if new_pwd != conf:
+            self.error_label.setText("Mật khẩu xác nhận không khớp!")
+            return
+
+        try:
+            self.key_manager.change_fallback_password(curr, new_pwd)
+        except KeyManagerError as e:
+            self.error_label.setText(str(e))
+            return
+
+        if self.db_manager.is_connected:
+            AuditLogRepository(self.db_manager).log(
+                "PASSWORD_CHANGED",
+                "SUCCESS",
+                "Đổi mật khẩu mở khóa",
+            )
+
+        self.current_pwd_input.clear()
+        self.new_pwd_input.clear()
+        self.confirm_pwd_input.clear()
+        self.error_label.setText("")
+
+        QMessageBox.information(self, "Hoàn tất", "Đã đổi mật khẩu thành công!")
+        self.accept()
+
+
 class SettingsDialog(QDialog):
     """
-    Security settings, biometric re-enrollment, and audit viewer.
+    Application settings, biometric/password updates, theme toggle, and activity history.
     """
+    theme_changed = Signal(str)
+
     def __init__(
         self,
         session_manager: SessionManager,
@@ -241,6 +373,7 @@ class SettingsDialog(QDialog):
         key_manager: Optional[KeyManager] = None,
         face_engine: Optional[FaceEngine] = None,
         anti_spoof_engine: Optional[AntiSpoofEngine] = None,
+        current_theme: str = "dark",
     ):
         super().__init__(parent)
         self.session_manager = session_manager
@@ -248,11 +381,12 @@ class SettingsDialog(QDialog):
         self.key_manager = key_manager
         self.face_engine = face_engine
         self.anti_spoof_engine = anti_spoof_engine
+        self._theme = normalize_theme(current_theme)
         self.settings_repo = SettingsRepository(self.db_manager)
         self.audit_repo = AuditLogRepository(self.db_manager)
 
-        self.setWindowTitle("Cài đặt bảo mật & Quản trị kho")
-        self.resize(680, 560)
+        self.setWindowTitle("Cài đặt")
+        self.resize(620, 500)
 
         self._init_ui()
         self._load_current_settings()
@@ -262,25 +396,25 @@ class SettingsDialog(QDialog):
         main_layout.setContentsMargins(20, 20, 20, 20)
         main_layout.setSpacing(16)
 
-        title = QLabel("CÀI ĐẶT BẢO MẬT & CHÍNH SÁCH KHO DỮ LIỆU")
+        title = QLabel("CÀI ĐẶT")
         title.setObjectName("headerTitle")
         main_layout.addWidget(title)
 
         self.tabs = QTabWidget()
 
-        # Tab 1: General & Timeout Policies
+        # Tab 1: General Settings
         policy_tab = QWidget()
         policy_layout = QVBoxLayout(policy_tab)
         policy_layout.setSpacing(16)
 
         # Auto-lock
         lock_row = QHBoxLayout()
-        lock_label = QLabel("Tự động khóa kho khi không hoạt động:")
+        lock_label = QLabel("Tự động khóa sau:")
         lock_label.setStyleSheet("font-weight: 500;")
         self.lock_combo = QComboBox()
         self.lock_combo.addItem("1 phút", "60")
         self.lock_combo.addItem("3 phút", "180")
-        self.lock_combo.addItem("5 phút (Khuyến nghị)", "300")
+        self.lock_combo.addItem("5 phút (Mặc định)", "300")
         self.lock_combo.addItem("10 phút", "600")
         self.lock_combo.addItem("15 phút", "900")
         self.lock_combo.addItem("30 phút", "1800")
@@ -291,10 +425,10 @@ class SettingsDialog(QDialog):
 
         # Max failed attempts
         attempt_row = QHBoxLayout()
-        attempt_label = QLabel("Số lần xác thực thất bại tối đa trước khi tạm khóa:")
+        attempt_label = QLabel("Khóa tạm khi nhập sai:")
         attempt_label.setStyleSheet("font-weight: 500;")
         self.attempt_combo = QComboBox()
-        self.attempt_combo.addItem("3 lần (Nghiêm ngặt)", "3")
+        self.attempt_combo.addItem("3 lần", "3")
         self.attempt_combo.addItem("5 lần (Mặc định)", "5")
         self.attempt_combo.addItem("10 lần", "10")
         attempt_row.addWidget(attempt_label)
@@ -302,97 +436,97 @@ class SettingsDialog(QDialog):
         attempt_row.addWidget(self.attempt_combo)
         policy_layout.addLayout(attempt_row)
 
-        # Info Box
-        info_box = QLabel(
-            "ℹ️ Khi người dùng không thao tác chuột/bàn phím trong khoảng thời gian trên, "
-            "hệ thống sẽ tự động khóa kho và xóa toàn bộ khóa mã hóa khỏi bộ nhớ RAM."
-        )
-        info_box.setWordWrap(True)
-        info_box.setStyleSheet("color: #94A3B8; background-color: #181A20; padding: 12px; border-radius: 6px;")
-        policy_layout.addWidget(info_box)
+        # Light / Dark Theme Switch
+        theme_row = QHBoxLayout()
+        theme_label = QLabel("Giao diện:")
+        theme_label.setStyleSheet("font-weight: 500;")
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItem("Tối", "dark")
+        self.theme_combo.addItem("Sáng", "light")
+        self.theme_combo.activated.connect(self._on_theme_combo_activated)
+        theme_row.addWidget(theme_label)
+        theme_row.addStretch()
+        theme_row.addWidget(self.theme_combo)
+        policy_layout.addLayout(theme_row)
 
-        # Face Re-Enrollment Section
-        bio_box = QFrame()
-        bio_box.setStyleSheet(
-            "QFrame { background-color: #181A20; border: 1px solid #2E3440; border-radius: 8px; }"
-        )
-        bio_layout = QVBoxLayout(bio_box)
-        bio_layout.setContentsMargins(14, 12, 14, 12)
-        bio_layout.setSpacing(8)
-
-        bio_title = QLabel("Xác thực khuôn mặt (Sinh trắc học)")
-        bio_title.setStyleSheet("font-weight: 600; font-size: 13px; color: #38BDF8; border: none;")
-        bio_layout.addWidget(bio_title)
-
-        bio_desc = QLabel(
-            "Thu nhận và tạo lại dữ liệu khuôn mặt mới để thay thế hồ sơ khuôn mặt cũ. "
-            "Toàn bộ tệp đã mã hóa và Mật khẩu dự phòng hiện tại vẫn được giữ nguyên."
-        )
-        bio_desc.setWordWrap(True)
-        bio_desc.setStyleSheet("color: #94A3B8; font-size: 12px; border: none;")
-        bio_layout.addWidget(bio_desc)
-
-        self.reenroll_face_btn = QPushButton("📸 Thu nhận & Tạo lại dữ liệu khuôn mặt mới")
-        self.reenroll_face_btn.setFixedHeight(38)
+        # Face Re-Enrollment Row
+        face_row = QHBoxLayout()
+        face_label = QLabel("Khuôn mặt mở khóa:")
+        face_label.setStyleSheet("font-weight: 500;")
+        self.reenroll_face_btn = QPushButton(" Đổi khuôn mặt")
+        self.reenroll_face_btn.setFixedSize(166, 36)
+        self.reenroll_face_btn.setIconSize(QSize(17, 17))
         self.reenroll_face_btn.setCursor(Qt.PointingHandCursor)
         self.reenroll_face_btn.clicked.connect(self._handle_reenroll_face)
-        bio_layout.addWidget(self.reenroll_face_btn, alignment=Qt.AlignLeft)
+        face_row.addWidget(face_label)
+        face_row.addStretch()
+        face_row.addWidget(self.reenroll_face_btn)
+        policy_layout.addLayout(face_row)
 
-        policy_layout.addWidget(bio_box)
+        # Change Password Row
+        pwd_row = QHBoxLayout()
+        pwd_label = QLabel("Mật khẩu dự phòng:")
+        pwd_label.setStyleSheet("font-weight: 500;")
+        self.change_password_btn = QPushButton(" Đổi mật khẩu")
+        self.change_password_btn.setFixedSize(166, 36)
+        self.change_password_btn.setIconSize(QSize(17, 17))
+        self.change_password_btn.setCursor(Qt.PointingHandCursor)
+        self.change_password_btn.clicked.connect(self._handle_change_password)
+        pwd_row.addWidget(pwd_label)
+        pwd_row.addStretch()
+        pwd_row.addWidget(self.change_password_btn)
+        policy_layout.addLayout(pwd_row)
 
         policy_layout.addStretch()
 
-        save_btn = QPushButton("Lưu cài đặt")
-        save_btn.setObjectName("primaryBtn")
-        save_btn.clicked.connect(self._save_settings)
-        policy_layout.addWidget(save_btn, alignment=Qt.AlignRight)
+        self.save_btn = QPushButton("Lưu")
+        self.save_btn.setObjectName("primaryBtn")
+        self.save_btn.setIcon(get_ui_icon("check", color="#FFFFFF", size=17))
+        self.save_btn.setIconSize(QSize(17, 17))
+        self.save_btn.clicked.connect(self._save_settings)
+        policy_layout.addWidget(self.save_btn, alignment=Qt.AlignRight)
 
-        self.tabs.addTab(policy_tab, "Chính sách & Khuôn mặt")
+        self.tabs.addTab(policy_tab, "Chung")
 
-        # Tab 2: Audit Logs
+        # Tab 2: Activity History
         audit_tab = QWidget()
         audit_layout = QVBoxLayout(audit_tab)
         self.audit_table = QTableWidget()
         self.audit_table.setColumnCount(4)
-        self.audit_table.setHorizontalHeaderLabels(["Thời gian", "Sự kiện", "Chi tiết", "Trạng thái"])
+        self.audit_table.setHorizontalHeaderLabels(["Thời gian", "Hoạt động", "Chi tiết", "Trạng thái"])
         self.audit_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.audit_table.setSelectionBehavior(QTableWidget.SelectRows)
         audit_layout.addWidget(self.audit_table)
-        self.tabs.addTab(audit_tab, "Nhật ký bảo mật (Audit)")
-
-        # Tab 3: Backup & Security Limits
-        backup_tab = QWidget()
-        backup_layout = QVBoxLayout(backup_tab)
-        backup_text = QTextEdit()
-        backup_text.setReadOnly(True)
-        backup_text.setHtml("""
-        <h3 style="color: #38BDF8;">HƯỚNG DẪN SAO LƯU & GIỚI HẠN BẢO MẬT</h3>
-        <p><b>1. Cơ chế sao lưu kho dữ liệu:</b><br/>
-        Để sao lưu kho, hãy sao chép toàn bộ thư mục <code>vault_store/</code> bao gồm:
-        <ul>
-            <li><code>vault.keys</code>: Chứa Master Key được mã hóa bởi DPAPI.</li>
-            <li><code>vault.db</code>: Cơ sở dữ liệu SQLite mã hóa toàn bộ trang bằng SQLCipher.</li>
-            <li><code>files/*.enc</code>: Các tệp đa phương tiện đã mã hóa AES-256-GCM.</li>
-        </ul>
-        <i>Lưu ý:</i> Vì <code>vault.keys</code> được bảo vệ bởi Windows DPAPI của tài khoản hiện tại, nếu chuyển sang máy khác, bạn cần nhập <b>Mật khẩu dự phòng</b> đã đăng ký để khôi phục quyền truy cập.</p>
-
-        <p><b>2. Giới hạn bảo vệ đối với Quản trị viên Windows:</b><br/>
-        Ứng dụng được thiết kế để bảo vệ tối đa dữ liệu khi lưu trữ (Data-at-Rest) và khi thiết bị bị đánh cắp.<br/>
-        Tuy nhiên, không có ứng dụng chạy trên Windows nào có thể chống lại một Quản trị viên có toàn quyền kiểm soát hệ điều hành (với khả năng đọc RAM tiến trình, chèn mã độc vào Kernel, hook API màn hình khi kho đang mở).<br/>
-        Nếu cần mức độ cô lập tuyệt đối trước cả tài khoản quản trị viên máy tính, hãy sử dụng giải pháp phần cứng bảo mật độc lập (Hardware Security Module).</p>
-        """)
-        backup_layout.addWidget(backup_text)
-        self.tabs.addTab(backup_tab, "Sao lưu & Cảnh báo")
+        self.tabs.addTab(audit_tab, "Lịch sử")
 
         main_layout.addWidget(self.tabs)
 
         # Dialog Buttons
         btn_row = QHBoxLayout()
         btn_row.addStretch()
-        close_btn = QPushButton("Đóng")
-        close_btn.clicked.connect(self.accept)
-        btn_row.addWidget(close_btn)
+        self.close_btn = QPushButton("Đóng")
+        self.close_btn.setIconSize(QSize(16, 16))
+        self.close_btn.clicked.connect(self.accept)
+        btn_row.addWidget(self.close_btn)
         main_layout.addLayout(btn_row)
+        self.refresh_theme_icons(self._theme)
+
+    def refresh_theme_icons(self, theme: str = "dark") -> None:
+        self._theme = normalize_theme(theme)
+        p = get_theme_palette(self._theme)
+        self.reenroll_face_btn.setIcon(get_ui_icon("camera", color=p["icon"], size=17))
+        self.change_password_btn.setIcon(get_ui_icon("key", color=p["icon"], size=17))
+        self.close_btn.setIcon(get_ui_icon("x", color=p["icon"], size=16))
+        self.theme_combo.setItemIcon(0, get_ui_icon("moon", color=p["icon"], size=15))
+        self.theme_combo.setItemIcon(1, get_ui_icon("sun", color=p["icon"], size=15))
+        self.tabs.setTabIcon(0, get_ui_icon("settings", color=p["icon_muted"], size=15))
+        self.tabs.setTabIcon(1, get_ui_icon("clock", color=p["icon_muted"], size=15))
+
+    def _on_theme_combo_activated(self, index: int) -> None:
+        selected_theme = normalize_theme(self.theme_combo.itemData(index))
+        self.settings_repo.set_setting("theme", selected_theme)
+        self.refresh_theme_icons(selected_theme)
+        self.theme_changed.emit(selected_theme)
 
     def _load_current_settings(self) -> None:
         auto_lock_sec = self.settings_repo.get_setting("auto_lock_seconds", str(self.session_manager.auto_lock_timeout_sec))
@@ -404,6 +538,11 @@ class SettingsDialog(QDialog):
         idx_attempt = self.attempt_combo.findData(max_failed)
         if idx_attempt >= 0:
             self.attempt_combo.setCurrentIndex(idx_attempt)
+
+        saved_theme = normalize_theme(self.settings_repo.get_setting("theme", self._theme))
+        idx_theme = self.theme_combo.findData(saved_theme)
+        if idx_theme >= 0:
+            self.theme_combo.setCurrentIndex(idx_theme)
 
         self._refresh_audit_logs()
 
@@ -423,21 +562,26 @@ class SettingsDialog(QDialog):
     def _save_settings(self) -> None:
         timeout_sec = int(self.lock_combo.currentData())
         max_attempts = int(self.attempt_combo.currentData())
+        selected_theme = normalize_theme(self.theme_combo.currentData())
 
         self.session_manager.auto_lock_timeout_sec = timeout_sec
         self.session_manager.max_failed_attempts = max_attempts
 
         self.settings_repo.set_setting("auto_lock_seconds", str(timeout_sec))
         self.settings_repo.set_setting("max_failed_attempts", str(max_attempts))
+        self.settings_repo.set_setting("theme", selected_theme)
 
-        QMessageBox.information(self, "Thành công", "Đã cập nhật chính sách bảo mật thành công.")
+        self.refresh_theme_icons(selected_theme)
+        self.theme_changed.emit(selected_theme)
+
+        QMessageBox.information(self, "Hoàn tất", "Đã lưu cài đặt.")
 
     def _handle_reenroll_face(self) -> None:
         if self.key_manager is None or not self.key_manager.is_unlocked:
             QMessageBox.warning(
                 self,
                 "Không thể thực hiện",
-                "Kho dữ liệu chưa được mở khóa đầy đủ hoặc thiếu KeyManager.",
+                "Kho hiện chưa được mở khóa.",
             )
             return
 
@@ -446,9 +590,8 @@ class SettingsDialog(QDialog):
 
         confirm = QMessageBox.question(
             self,
-            "Xác nhận tạo lại dữ liệu khuôn mặt",
-            "Bạn có muốn thu nhận và tạo lại dữ liệu khuôn mặt mới không?\n"
-            "Dữ liệu khuôn mặt cũ sẽ được thay thế sau khi bạn chụp và lưu khuôn mặt mới.",
+            "Đổi khuôn mặt",
+            "Thay thế khuôn mặt mở khóa hiện tại bằng khuôn mặt mới?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
         )
@@ -461,6 +604,25 @@ class SettingsDialog(QDialog):
             db_manager=self.db_manager,
             anti_spoof_engine=self.anti_spoof_engine,
             parent=self,
+            theme=self._theme,
+        )
+        if dlg.exec() == QDialog.Accepted:
+            self._refresh_audit_logs()
+
+    def _handle_change_password(self) -> None:
+        if self.key_manager is None or not self.key_manager.is_unlocked:
+            QMessageBox.warning(
+                self,
+                "Không thể thực hiện",
+                "Kho hiện chưa được mở khóa.",
+            )
+            return
+
+        dlg = ChangePasswordDialog(
+            key_manager=self.key_manager,
+            db_manager=self.db_manager,
+            parent=self,
+            theme=self._theme,
         )
         if dlg.exec() == QDialog.Accepted:
             self._refresh_audit_logs()

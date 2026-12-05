@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QMessageBox,
 )
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal, QSize
 from PySide6.QtGui import QImage, QPixmap, QPainter, QColor, QPen
 
 import enum
@@ -34,7 +34,9 @@ from auth.session import SessionManager
 from crypto.key_manager import KeyManager
 from database.repositories import BiometricRepository
 from ui.camera_worker import AuthCameraWorker
-from ui.register_screen import _create_password_input_row
+from ui.icon_helper import get_app_pixmap, get_ui_icon, get_ui_pixmap
+from ui.register_screen import _create_password_input_row, _refresh_toggle_btn_icon
+from ui.styles import get_banner_style, get_theme_palette
 
 
 class AuthPhase(enum.Enum):
@@ -69,6 +71,8 @@ class AuthScreen(QWidget):
         self.auth_phase: AuthPhase = AuthPhase.ANTI_SPOOFING
         self._frame_count: int = 0
         self._restart_token: int = 0
+        self._theme: str = "dark"
+        self._banner_state: str = "info"
 
         self.liveness_engine = LivenessChallengeEngine(challenge_timeout_sec=5.0)
         self.cap: Optional[cv2.VideoCapture] = None
@@ -89,23 +93,25 @@ class AuthScreen(QWidget):
         # Container Card
         card = QFrame()
         card.setObjectName("authCard")
-        card.setFixedSize(560, 680)
+        card.setFixedSize(520, 620)
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(30, 25, 30, 25)
-        card_layout.setSpacing(14)
+        card_layout.setContentsMargins(28, 22, 28, 22)
+        card_layout.setSpacing(12)
 
-        # Header Title
-        title = QLabel("MỞ KHÓA KHO DỮ LIỆU RIÊNG TƯ")
+        # Header Icon & Title
+        logo_lbl = QLabel()
+        logo_pm = get_app_pixmap(40)
+        if not logo_pm.isNull():
+            logo_lbl.setPixmap(logo_pm)
+        logo_lbl.setAlignment(Qt.AlignCenter)
+        card_layout.addWidget(logo_lbl)
+
+        title = QLabel("MỞ KHÓA")
         title.setObjectName("headerTitle")
         title.setAlignment(Qt.AlignCenter)
         card_layout.addWidget(title)
 
-        subtitle = QLabel("Xác thực khuôn mặt với kiểm tra người dùng thật (Liveness)")
-        subtitle.setStyleSheet("color: #94A3B8; font-size: 12px;")
-        subtitle.setAlignment(Qt.AlignCenter)
-        card_layout.addWidget(subtitle)
-
-        # Stack: 0 = Face Auth, 1 = PIN Auth
+        # Stack: 0 = Face Auth, 1 = Password Auth
         self.stack = QStackedWidget()
 
         # Page 0: Webcam View & Challenge
@@ -123,16 +129,13 @@ class AuthScreen(QWidget):
 
         # Challenge Instruction Banner
         self.challenge_banner = QLabel("Khởi động nhận diện...")
-        self.challenge_banner.setStyleSheet(
-            "background-color: #1E293B; color: #38BDF8; font-weight: bold; font-size: 14px; "
-            "padding: 10px; border-radius: 8px; border: 1px solid #334155;"
-        )
+        self.challenge_banner.setStyleSheet(get_banner_style(self._theme, "info"))
         self.challenge_banner.setAlignment(Qt.AlignCenter)
         face_layout.addWidget(self.challenge_banner)
 
         # Status & Progress
         self.status_label = QLabel("Hướng khuôn mặt vào giữa khung hình")
-        self.status_label.setStyleSheet("color: #94A3B8; font-size: 12px;")
+        self.status_label.setObjectName("mutedText")
         self.status_label.setAlignment(Qt.AlignCenter)
         face_layout.addWidget(self.status_label)
 
@@ -140,19 +143,19 @@ class AuthScreen(QWidget):
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFixedHeight(4)
-        self.progress_bar.setStyleSheet(
-            "QProgressBar { background-color: #1E293B; border: none; border-radius: 2px; } "
-            "QProgressBar::chunk { background-color: #38BDF8; border-radius: 2px; }"
-        )
+        self.progress_bar.setFixedHeight(5)
         face_layout.addWidget(self.progress_bar)
 
         btn_row = QHBoxLayout()
-        self.retry_btn = QPushButton("Thử lại Liveness")
+        self.retry_btn = QPushButton("Thử lại")
+        self.retry_btn.setFixedHeight(38)
+        self.retry_btn.setIconSize(QSize(16, 16))
         self.retry_btn.clicked.connect(self._restart_liveness)
         btn_row.addWidget(self.retry_btn)
 
-        self.switch_to_password_btn = QPushButton("Dùng mật khẩu dự phòng")
+        self.switch_to_password_btn = QPushButton("Dùng mật khẩu")
+        self.switch_to_password_btn.setFixedHeight(38)
+        self.switch_to_password_btn.setIconSize(QSize(16, 16))
         self.switch_to_password_btn.clicked.connect(lambda: self._switch_to_page(1))
         btn_row.addWidget(self.switch_to_password_btn)
         face_layout.addLayout(btn_row)
@@ -165,35 +168,39 @@ class AuthScreen(QWidget):
         pwd_layout.setAlignment(Qt.AlignCenter)
         pwd_layout.setSpacing(16)
 
-        pwd_icon = QLabel("🔐")
-        pwd_icon.setStyleSheet("font-size: 48px;")
-        pwd_icon.setAlignment(Qt.AlignCenter)
-        pwd_layout.addWidget(pwd_icon)
+        self.pwd_icon = QLabel()
+        self.pwd_icon.setAlignment(Qt.AlignCenter)
+        pwd_layout.addWidget(self.pwd_icon)
 
-        pwd_desc = QLabel("Nhập mật khẩu dự phòng đã thiết lập cho kho dữ liệu:")
-        pwd_desc.setStyleSheet("color: #94A3B8; font-size: 13px;")
+        pwd_desc = QLabel("Nhập mật khẩu để mở khóa:")
+        pwd_desc.setObjectName("mutedText")
         pwd_desc.setAlignment(Qt.AlignCenter)
         pwd_layout.addWidget(pwd_desc)
 
         self.password_input, self.password_toggle_btn, pwd_input_row = _create_password_input_row(
-            "Nhập mật khẩu dự phòng...",
+            "Nhập mật khẩu...",
             "Hiện / Ẩn mật khẩu",
         )
         self.password_input.returnPressed.connect(self._handle_password_submit)
         pwd_layout.addLayout(pwd_input_row)
 
         self.password_status = QLabel("")
-        self.password_status.setStyleSheet("color: #EF4444; font-size: 12px;")
+        self.password_status.setObjectName("errorText")
         self.password_status.setAlignment(Qt.AlignCenter)
         pwd_layout.addWidget(self.password_status)
 
         pwd_btn_row = QHBoxLayout()
-        self.submit_password_btn = QPushButton("Mở khóa bằng mật khẩu")
+        self.submit_password_btn = QPushButton("Mở khóa")
         self.submit_password_btn.setObjectName("primaryBtn")
+        self.submit_password_btn.setFixedHeight(40)
+        self.submit_password_btn.setIcon(get_ui_icon("unlock", color="#FFFFFF", size=17))
+        self.submit_password_btn.setIconSize(QSize(17, 17))
         self.submit_password_btn.clicked.connect(self._handle_password_submit)
         pwd_btn_row.addWidget(self.submit_password_btn)
 
-        self.back_to_face_btn = QPushButton("Quay lại quét khuôn mặt")
+        self.back_to_face_btn = QPushButton("Quét khuôn mặt")
+        self.back_to_face_btn.setFixedHeight(40)
+        self.back_to_face_btn.setIconSize(QSize(17, 17))
         self.back_to_face_btn.clicked.connect(lambda: self._switch_to_page(0))
         pwd_btn_row.addWidget(self.back_to_face_btn)
         pwd_layout.addLayout(pwd_btn_row)
@@ -202,6 +209,23 @@ class AuthScreen(QWidget):
         card_layout.addWidget(self.stack)
 
         main_layout.addWidget(card, alignment=Qt.AlignCenter)
+        self.refresh_theme_icons("dark")
+
+    def refresh_theme_icons(self, theme: str = "dark") -> None:
+        self._theme = theme
+        p = get_theme_palette(theme)
+        self.retry_btn.setIcon(get_ui_icon("refresh-cw", color=p["icon"], size=16))
+        self.switch_to_password_btn.setIcon(get_ui_icon("key", color=p["icon"], size=16))
+        self.back_to_face_btn.setIcon(get_ui_icon("scan-face", color=p["icon"], size=17))
+        self.pwd_icon.setPixmap(get_ui_pixmap("lock", color=p["accent"], size=44))
+        self.password_toggle_btn._theme = theme
+        _refresh_toggle_btn_icon(self.password_input, self.password_toggle_btn, theme=theme)
+        self.challenge_banner.setStyleSheet(get_banner_style(theme, self._banner_state))
+
+    def _set_banner(self, text: str, state: str = "info") -> None:
+        self._banner_state = state
+        self.challenge_banner.setText(text)
+        self.challenge_banner.setStyleSheet(get_banner_style(self._theme, state))
 
     def start_camera(self) -> None:
         """Starts background webcam capture & anti-spoofing/liveness worker."""
@@ -271,12 +295,8 @@ class AuthScreen(QWidget):
         self.anti_spoof_engine.reset()
         self.liveness_engine.reset(num_challenges=1)
         self._frame_count = 0
-        self.challenge_banner.setText("🛡️ KIỂM TRA NGƯỜI THẬT: Vui lòng nhìn thẳng vào camera...")
-        self.challenge_banner.setStyleSheet(
-            "background-color: #1E293B; color: #38BDF8; font-weight: bold; font-size: 14px; "
-            "padding: 10px; border-radius: 8px; border: 1px solid #334155;"
-        )
-        self.status_label.setText("Đang phân tích cấu trúc da và hình ảnh chống giả mạo...")
+        self._set_banner("Nhìn thẳng vào camera", "info")
+        self.status_label.setText("")
         self.progress_bar.setValue(0)
 
     def _restart_liveness(self) -> None:
@@ -341,57 +361,36 @@ class AuthScreen(QWidget):
             return
 
         if status == "multi_face":
-            self.challenge_banner.setText("⚠️ Phát hiện nhiều khuôn mặt! Chỉ một người trước camera.")
-            self.challenge_banner.setStyleSheet(
-                "background-color: #450A0A; color: #F87171; font-weight: bold; font-size: 14px; "
-                "padding: 10px; border-radius: 8px; border: 1px solid #B91C1C;"
-            )
+            self._set_banner("Chỉ cho phép 1 khuôn mặt trước camera!", "danger")
             return
 
         if status == "no_face":
-            self.challenge_banner.setText("Không tìm thấy khuôn mặt trong khung hình")
-            self.status_label.setText("Hướng khuôn mặt vào giữa khung hình (cách camera tối thiểu 25 cm)")
+            self._set_banner("Đưa khuôn mặt vào khung hình", "info")
+            self.status_label.setText("")
             return
 
         if status == "distance_invalid":
-            msg = payload.get("message", "Khoảng cách không hợp lệ (yêu cầu tối thiểu 25 cm)")
+            msg = payload.get("message", "Vui lòng lùi xa camera (>= 25 cm)")
             self.progress_bar.setValue(0)
-            self.challenge_banner.setText("📏 ĐIỀU CHỈNH KHOẢNG CÁCH (>= 25 cm)")
-            self.challenge_banner.setStyleSheet(
-                "background-color: #78350F; color: #FCD34D; font-weight: bold; font-size: 14px; "
-                "padding: 10px; border-radius: 8px; border: 1px solid #D97706;"
-            )
-            self.status_label.setText(f"⚠️ {msg}")
+            self._set_banner("Lùi xa camera (>= 25 cm)", "warn")
+            self.status_label.setText(msg)
             return
 
         dist_res = payload.get("distance")
-        dist_info = f" | Khoảng cách: {dist_res.distance_cm:.1f} cm" if dist_res else ""
+        dist_info = f"Khoảng cách: {dist_res.distance_cm:.0f} cm" if dist_res else ""
 
         if status == "anti_spoof_progress":
             as_res = payload.get("anti_spoof")
             if as_res:
                 self.progress_bar.setValue(as_res.progress_pct)
-                self.challenge_banner.setText(f"🛡️ {as_res.message}")
-                self.challenge_banner.setStyleSheet(
-                    "background-color: #1E293B; color: #38BDF8; font-weight: bold; font-size: 14px; "
-                    "padding: 10px; border-radius: 8px; border: 1px solid #334155;"
-                )
-                self.status_label.setText(
-                    f"Phân tích quang phổ da: {as_res.real_score * 100:.1f}%{dist_info}"
-                )
+                self._set_banner("Đang kiểm tra...", "info")
+                self.status_label.setText(dist_info)
             return
 
         if status == "anti_spoof_passed":
             self.auth_phase = AuthPhase.ACTIVE_LIVENESS
-            real_score = payload.get("real_score", 1.0)
-            self.challenge_banner.setText(payload.get("prompt", ""))
-            self.challenge_banner.setStyleSheet(
-                "background-color: #064E3B; color: #34D399; font-weight: bold; font-size: 14px; "
-                "padding: 10px; border-radius: 8px; border: 1px solid #059669;"
-            )
-            self.status_label.setText(
-                f"✅ Đã xác nhận người thật ({real_score * 100:.1f}%){dist_info}"
-            )
+            self._set_banner(payload.get("prompt", ""), "success")
+            self.status_label.setText(dist_info)
             self.progress_bar.setValue(20)
             return
 
@@ -399,41 +398,27 @@ class AuthScreen(QWidget):
             state = payload.get("liveness_state")
             prompt = payload.get("prompt", "")
             telemetry = payload.get("telemetry", {})
-            self.challenge_banner.setText(prompt)
             self.progress_bar.setValue(telemetry.get("progress_pct", 0))
-            if dist_res:
-                self.status_label.setText(f"Thực hiện thử thách{dist_info} (tối thiểu: 25 cm)")
+            if dist_info:
+                self.status_label.setText(dist_info)
 
             if state in (ChallengeState.ACTION_DETECTED, ChallengeState.HOLDING_ACTION):
-                self.challenge_banner.setStyleSheet(
-                    "background-color: #064E3B; color: #34D399; font-weight: bold; font-size: 14px; "
-                    "padding: 10px; border-radius: 8px; border: 1px solid #059669;"
-                )
+                self._set_banner(prompt, "success")
             else:
-                self.challenge_banner.setStyleSheet(
-                    "background-color: #1E293B; color: #38BDF8; font-weight: bold; font-size: 14px; "
-                    "padding: 10px; border-radius: 8px; border: 1px solid #334155;"
-                )
+                self._set_banner(prompt, "info")
             return
 
         if status == "fake":
             msg = payload.get("message", "Phát hiện dấu hiệu giả mạo!")
-            self.challenge_banner.setText(f"❌ {msg}")
-            self.challenge_banner.setStyleSheet(
-                "background-color: #450A0A; color: #EF4444; font-weight: bold; font-size: 14px; "
-                "padding: 10px; border-radius: 8px; border: 1px solid #7F1D1D;"
-            )
-            self._handle_auth_failure(f"Từ chối: {msg}")
+            self._set_banner("Không hợp lệ", "danger")
+            self._handle_auth_failure(msg)
             return
 
         if status == "liveness_passed":
             self.auth_phase = AuthPhase.VERIFYING
             self.progress_bar.setValue(100)
-            self.challenge_banner.setStyleSheet(
-                "background-color: #064E3B; color: #10B981; font-weight: bold; font-size: 14px; "
-                "padding: 10px; border-radius: 8px; border: 1px solid #10B981;"
-            )
-            self.status_label.setText("Liveness xác nhận thành công! Đang so khớp danh tính...")
+            self._set_banner("Đang mở khóa...", "success")
+            self.status_label.setText("Đang mở khóa...")
             QApplication.processEvents()
             self._verify_biometrics(payload["frame"], payload["face"])
             return
@@ -479,7 +464,7 @@ class AuthScreen(QWidget):
                 self.stop_camera()
                 self.login_success.emit(label)
             else:
-                self._handle_auth_failure(f"Khuôn mặt không khớp với chủ kho! (Điểm tương đồng: {score:.2f})")
+                self._handle_auth_failure("Khuôn mặt không khớp!")
 
         except Exception as e:
             self._handle_auth_failure(f"Lỗi xác thực: {str(e)}")
@@ -502,11 +487,7 @@ class AuthScreen(QWidget):
 
     def _apply_lockout_ui(self, duration_sec: int) -> None:
         self.stop_camera()
-        self.challenge_banner.setText("TẠM KHÓA XÁC THỰC")
-        self.challenge_banner.setStyleSheet(
-            "background-color: #450A0A; color: #EF4444; font-weight: bold; font-size: 14px; "
-            "padding: 10px; border-radius: 8px; border: 1px solid #7F1D1D;"
-        )
+        self._set_banner("TẠM KHÓA XÁC THỰC", "danger")
         msg = f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {duration_sec}s..."
         self.status_label.setText(msg)
         self.password_status.setText(msg)
@@ -527,10 +508,7 @@ class AuthScreen(QWidget):
             self.submit_password_btn.setEnabled(True)
             self.password_input.setEnabled(True)
             self.password_status.setText("")
-            self.challenge_banner.setStyleSheet(
-                "background-color: #1E293B; color: #38BDF8; font-weight: bold; font-size: 14px; "
-                "padding: 10px; border-radius: 8px; border: 1px solid #334155;"
-            )
+            self._set_banner("Nhìn thẳng vào camera", "info")
             self.status_label.setText("Đã hết thời gian chờ. Bạn có thể thử lại.")
             if self.stack.currentIndex() == 0:
                 self._restart_liveness()

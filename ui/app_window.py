@@ -6,6 +6,7 @@ and instant lock triggers.
 from __future__ import annotations
 
 import os
+import json
 from typing import Optional
 
 from PySide6.QtWidgets import (
@@ -25,9 +26,10 @@ from database.db_manager import DBManager
 from database.repositories import BiometricRepository
 from media.player import MediaPlaybackManager
 from ui.auth_screen import AuthScreen
+from ui.icon_helper import get_app_icon, get_smooth_app_font
 from ui.register_screen import RegisterScreen, SetupPasswordScreen
 from ui.vault_screen import VaultScreen
-from ui.styles import DARK_THEME_QSS
+from ui.styles import get_theme_qss, normalize_theme
 from vault.vault_service import VaultService
 
 
@@ -61,9 +63,12 @@ class MainWindow(QMainWindow):
         self.vault_data_dir = os.path.abspath(vault_data_dir)
         os.makedirs(self.vault_data_dir, exist_ok=True)
 
-        self.setWindowTitle("Private Vault - Quản lý Ảnh & Video Riêng tư")
+        self.setWindowTitle("Private Vault")
+        self.setWindowIcon(get_app_icon())
+        self.setFont(get_smooth_app_font(10))
         self.resize(1120, 760)
-        self.setStyleSheet(DARK_THEME_QSS)
+        self._ui_prefs_path = os.path.join(self.vault_data_dir, "ui_prefs.json")
+        self.current_theme: str = self._load_theme_preference()
 
         # Core Backend Services
         self.key_store_path = os.path.join(self.vault_data_dir, "vault.keys")
@@ -91,6 +96,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.stack)
 
         self._init_screens()
+        self.apply_theme(self.current_theme)
         self._route_initial_screen()
 
     def _init_screens(self) -> None:
@@ -134,7 +140,41 @@ class MainWindow(QMainWindow):
             anti_spoof_engine=self.anti_spoof_engine,
         )
         self.vault_screen.request_lock.connect(self.lock_vault)
+        self.vault_screen.theme_changed.connect(self.set_theme)
         self.stack.addWidget(self.vault_screen)
+
+    def _load_theme_preference(self) -> str:
+        try:
+            if os.path.isfile(self._ui_prefs_path):
+                with open(self._ui_prefs_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return normalize_theme(data.get("theme"))
+        except Exception:
+            pass
+        return "dark"
+
+    def _save_theme_preference(self, theme: str) -> None:
+        try:
+            with open(self._ui_prefs_path, "w", encoding="utf-8") as f:
+                json.dump({"theme": normalize_theme(theme)}, f)
+        except Exception:
+            pass
+
+    def apply_theme(self, theme: str) -> None:
+        """Applies light or dark QSS stylesheet and refreshes vector icons across screens."""
+        resolved = normalize_theme(theme)
+        self.current_theme = resolved
+        self.setStyleSheet(get_theme_qss(resolved))
+        self.auth_screen.refresh_theme_icons(resolved)
+        self.register_screen.refresh_theme_icons(resolved)
+        self.setup_password_screen.refresh_theme_icons(resolved)
+        self.vault_screen.refresh_theme_icons(resolved)
+
+    def set_theme(self, theme: str) -> None:
+        """Applies and persists the selected UI theme."""
+        resolved = normalize_theme(theme)
+        self._save_theme_preference(resolved)
+        self.apply_theme(resolved)
 
     def _route_initial_screen(self) -> None:
         """Determines if the vault is new, missing a V3 password, or ready for login."""

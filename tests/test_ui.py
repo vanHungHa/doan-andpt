@@ -30,6 +30,7 @@ def test_main_window_initialization(qapp):
     with tempfile.TemporaryDirectory() as tmpdir:
         win = MainWindow(vault_data_dir=tmpdir)
         assert win is not None
+        assert not win.windowIcon().isNull()
         # On fresh vault, should route to register_screen
         assert win.stack.currentWidget() == win.register_screen
         win.close()
@@ -49,18 +50,19 @@ def test_auth_screen_password_visibility_toggle(qapp):
 
         screen = AuthScreen(fe, km, sm, bio_repo)
 
-        # Initial state: Password mode
+        # Initial state: Password mode with vector eye icon
         assert screen.password_input.echoMode() == QLineEdit.Password
+        assert not screen.password_toggle_btn.icon().isNull()
 
         # Toggle on -> Normal mode
         screen.password_toggle_btn.setChecked(True)
         assert screen.password_input.echoMode() == QLineEdit.Normal
-        assert screen.password_toggle_btn.text() == "🔒"
+        assert not screen.password_toggle_btn.icon().isNull()
 
         # Toggle off -> Password mode
         screen.password_toggle_btn.setChecked(False)
         assert screen.password_input.echoMode() == QLineEdit.Password
-        assert screen.password_toggle_btn.text() == "👁"
+        assert not screen.password_toggle_btn.icon().isNull()
 
 
 def test_auth_screen_password_unlock_flow(qapp):
@@ -384,6 +386,7 @@ def test_settings_dialog_reenroll_face_workflow(qapp, monkeypatch):
         sm = SessionManager()
         fe = FaceEngine()
         settings_dlg = SettingsDialog(sm, dbm, key_manager=km, face_engine=fe)
+        assert settings_dlg.tabs.count() == 2
         assert hasattr(settings_dlg, "reenroll_face_btn")
         assert settings_dlg.reenroll_face_btn.isEnabled()
 
@@ -411,6 +414,112 @@ def test_settings_dialog_reenroll_face_workflow(qapp, monkeypatch):
 
         dbm.close()
         km.lock()
+
+
+def test_settings_dialog_change_password_workflow(qapp, monkeypatch):
+    """Verifies SettingsDialog exposes change password button and ChangePasswordDialog updates password safely."""
+    from PySide6.QtWidgets import QMessageBox
+    from ui.settings_dialog import SettingsDialog, ChangePasswordDialog
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        km = KeyManager(os.path.join(tmpdir, "vault.keys"))
+        km.initialize_vault("OldPass123!")
+        original_kek = km.kek
+
+        dbm = DBManager(os.path.join(tmpdir, "vault.db"))
+        dbm.connect(km.db_key_hex)
+
+        sm = SessionManager()
+        settings_dlg = SettingsDialog(sm, dbm, key_manager=km)
+        assert hasattr(settings_dlg, "change_password_btn")
+        assert settings_dlg.change_password_btn.isEnabled()
+
+        dlg = ChangePasswordDialog(km, dbm)
+
+        # 1. Wrong current password rejected
+        dlg.current_pwd_input.setText("WrongPass1!")
+        dlg.new_pwd_input.setText("NewPass456!")
+        dlg.confirm_pwd_input.setText("NewPass456!")
+        dlg._handle_save()
+        assert "không chính xác" in dlg.error_label.text()
+
+        # 2. Weak new password rejected
+        dlg.current_pwd_input.setText("OldPass123!")
+        dlg.new_pwd_input.setText("123456")
+        dlg.confirm_pwd_input.setText("123456")
+        dlg._handle_save()
+        assert dlg.error_label.text() != ""
+
+        # 3. Valid password change succeeds & writes audit log
+        monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: QMessageBox.Ok)
+        dlg.current_pwd_input.setText("OldPass123!")
+        dlg.new_pwd_input.setText("NewPass456!")
+        dlg.confirm_pwd_input.setText("NewPass456!")
+        dlg._handle_save()
+        assert dlg.error_label.text() == ""
+
+        settings_dlg._refresh_audit_logs()
+        events = [
+            settings_dlg.audit_table.item(r, 1).text()
+            for r in range(settings_dlg.audit_table.rowCount())
+        ]
+        assert "PASSWORD_CHANGED" in events
+
+        # 4. Verify unlock behavior after lock
+        km.lock()
+        assert km.verify_and_unlock_with_password("OldPass123!") is False
+        assert km.verify_and_unlock_with_password("NewPass456!") is True
+        assert km.kek == original_kek
+
+        dbm.close()
+        km.lock()
+
+
+def test_settings_dialog_theme_switching_and_persistence(qapp, monkeypatch):
+    """Verifies SettingsDialog switches Light/Dark theme live and persists across MainWindow restarts."""
+    from PySide6.QtWidgets import QMessageBox
+    from ui.settings_dialog import SettingsDialog
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        km = KeyManager(os.path.join(tmpdir, "vault.keys"))
+        km.initialize_vault("ThemeTest1!")
+        km.lock()
+
+        monkeypatch.setattr(AuthScreen, "start_camera", lambda self: None)
+        win = MainWindow(vault_data_dir=tmpdir)
+        assert win.current_theme == "dark"
+
+        # Unlock via password
+        win.auth_screen._switch_to_page(1)
+        win.auth_screen.password_input.setText("ThemeTest1!")
+        win.auth_screen._handle_password_submit()
+
+        dlg = SettingsDialog(
+            win.session_manager,
+            win.db_manager,
+            win.vault_screen,
+            key_manager=win.key_manager,
+            current_theme=win.current_theme,
+        )
+        dlg.theme_changed.connect(win.set_theme)
+
+        light_idx = dlg.theme_combo.findData("light")
+        assert light_idx >= 0
+        dlg.theme_combo.setCurrentIndex(light_idx)
+        monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: QMessageBox.Ok)
+        dlg._save_settings()
+
+        assert win.current_theme == "light"
+        assert "#F1F5F9" in win.styleSheet()
+        assert dlg.settings_repo.get_setting("theme") == "light"
+        dlg.close()
+        win.close()
+
+        # Re-open MainWindow in same vault_data_dir -> Light theme restored at startup
+        win2 = MainWindow(vault_data_dir=tmpdir)
+        assert win2.current_theme == "light"
+        assert "#F1F5F9" in win2.styleSheet()
+        win2.close()
 
 
 

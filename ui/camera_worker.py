@@ -126,7 +126,7 @@ class AuthCameraWorker(QThread):
         try:
             cap = open_webcam(self.camera_index)
             if cap is None or not cap.isOpened():
-                self.camera_error.emit("⚠️ Không thể mở Webcam.\nVui lòng sử dụng mã PIN dự phòng.")
+                self.camera_error.emit("⚠️ Không thể mở camera.\nVui lòng dùng mật khẩu để mở khóa.")
                 return
 
             phase = "ANTI_SPOOFING"
@@ -139,7 +139,7 @@ class AuthCameraWorker(QThread):
                 if not ret or frame is None:
                     read_failures += 1
                     if read_failures > 40:
-                        self.camera_error.emit("⚠️ Mất kết nối Webcam.\nVui lòng thử lại hoặc dùng mã PIN.")
+                        self.camera_error.emit("⚠️ Mất kết nối camera.\nVui lòng thử lại hoặc dùng mật khẩu.")
                         break
                     self.msleep(20)
                     continue
@@ -300,7 +300,7 @@ class AuthCameraWorker(QThread):
 
                     elif state == ChallengeState.FAILED:
                         payload["status"] = "failed"
-                        payload["message"] = "Thử thách liveness không đạt yêu cầu."
+                        payload["message"] = "Không đạt yêu cầu. Vui lòng thử lại."
                         with self._state_lock:
                             self._paused = True
                         self.frame_ready.emit(bgr_to_qimage(annotated), payload)
@@ -379,7 +379,7 @@ class RegisterCameraWorker(QThread):
                     break
 
                 is_good_face = False
-                status_msg = "Hãy tiến lại gần camera và giữ khuôn mặt thẳng vào giữa khung hình"
+                status_msg = "Nhìn thẳng vào giữa khung hình"
 
                 if face is not None:
                     bx, by, bw, bh = int(face[0]), int(face[1]), int(face[2]), int(face[3])
@@ -392,13 +392,13 @@ class RegisterCameraWorker(QThread):
                             if as_res.state == AntiSpoofState.FAKE:
                                 is_good_face = False
                                 cv2.rectangle(annotated, (bx, by), (bx + bw, by + bh), (0, 0, 255), 2)
-                                status_msg = f"❌ Phát hiện dấu hiệu giả mạo: {as_res.message}"
+                                status_msg = f"❌ {as_res.message}"
                             elif as_res.state != AntiSpoofState.REAL:
-                                status_msg = f"🛡️ Đang kiểm tra người thật ({as_res.real_score * 100:.0f}%)..."
+                                status_msg = "Đang kiểm tra..."
 
                         if is_good_face:
                             cv2.rectangle(annotated, (bx, by), (bx + bw, by + bh), (0, 255, 0), 2)
-                            status_msg = "✅ Vị trí khuôn mặt rất tốt! Nhấn nút bên dưới để hoàn tất."
+                            status_msg = "✅ Hợp lệ! Nhấn nút bên dưới để hoàn tất."
                             # Throttle SFace embedding extraction to every 8 frames (~4Hz)
                             frame_count += 1
                             if latest_embedding is None or frame_count % 8 == 0:
