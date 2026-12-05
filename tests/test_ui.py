@@ -35,7 +35,7 @@ def test_main_window_initialization(qapp):
         win.close()
 
 
-def test_auth_screen_pin_visibility_toggle(qapp):
+def test_auth_screen_password_visibility_toggle(qapp):
     with tempfile.TemporaryDirectory() as tmpdir:
         key_store = os.path.join(tmpdir, "vault.keys")
         km = KeyManager(key_store)
@@ -50,44 +50,44 @@ def test_auth_screen_pin_visibility_toggle(qapp):
         screen = AuthScreen(fe, km, sm, bio_repo)
 
         # Initial state: Password mode
-        assert screen.pin_input.echoMode() == QLineEdit.Password
+        assert screen.password_input.echoMode() == QLineEdit.Password
 
         # Toggle on -> Normal mode
-        screen.pin_toggle_btn.setChecked(True)
-        assert screen.pin_input.echoMode() == QLineEdit.Normal
-        assert screen.pin_toggle_btn.text() == "🔒"
+        screen.password_toggle_btn.setChecked(True)
+        assert screen.password_input.echoMode() == QLineEdit.Normal
+        assert screen.password_toggle_btn.text() == "🔒"
 
         # Toggle off -> Password mode
-        screen.pin_toggle_btn.setChecked(False)
-        assert screen.pin_input.echoMode() == QLineEdit.Password
-        assert screen.pin_toggle_btn.text() == "👁"
+        screen.password_toggle_btn.setChecked(False)
+        assert screen.password_input.echoMode() == QLineEdit.Password
+        assert screen.password_toggle_btn.text() == "👁"
 
 
-def test_auth_screen_pin_unlock_flow(qapp):
+def test_auth_screen_password_unlock_flow(qapp):
     with tempfile.TemporaryDirectory() as tmpdir:
-        # Initialize MainWindow with an already initialized vault
+        # Initialize MainWindow with an already initialized vault (V3 password)
         km = KeyManager(os.path.join(tmpdir, "vault.keys"))
-        km.initialize_vault("MyPin123456")
+        km.initialize_vault("MyPwd1234!")
         km.lock()
 
         win = MainWindow(vault_data_dir=tmpdir)
         # Should route to auth_screen
         assert win.stack.currentWidget() == win.auth_screen
 
-        # Switch to PIN page
+        # Switch to fallback password page
         win.auth_screen._switch_to_page(1)
         assert win.auth_screen.stack.currentIndex() == 1
         assert not win.auth_screen.camera_timer.isActive()
 
-        # Submit wrong PIN
-        win.auth_screen.pin_input.setText("WrongPin!")
-        win.auth_screen._handle_pin_submit()
-        assert "Mã PIN không chính xác" in win.auth_screen.pin_status.text()
+        # Submit wrong password
+        win.auth_screen.password_input.setText("WrongPwd!")
+        win.auth_screen._handle_password_submit()
+        assert "Mật khẩu không chính xác" in win.auth_screen.password_status.text()
         assert win.stack.currentWidget() == win.auth_screen
 
-        # Submit correct PIN
-        win.auth_screen.pin_input.setText("MyPin123456")
-        win.auth_screen._handle_pin_submit()
+        # Submit correct password
+        win.auth_screen.password_input.setText("MyPwd1234!")
+        win.auth_screen._handle_password_submit()
 
         # Should unlock and transition to vault_screen
         assert win.session_manager.is_authenticated
@@ -101,7 +101,7 @@ def test_auth_screen_pin_unlock_flow(qapp):
         assert not win.key_manager.is_unlocked
         assert win.stack.currentWidget() == win.auth_screen
         assert win.auth_screen.stack.currentIndex() == 0
-        assert win.auth_screen.pin_input.text() == ""
+        assert win.auth_screen.password_input.text() == ""
         win.close()
 
 
@@ -109,7 +109,7 @@ def test_auth_screen_lockout_countdown_and_page_safety(qapp):
     with tempfile.TemporaryDirectory() as tmpdir:
         key_store = os.path.join(tmpdir, "vault.keys")
         km = KeyManager(key_store)
-        km.initialize_vault("PinMaster678!")
+        km.initialize_vault("PwdMaster8!")
         km.lock()
 
         db_path = os.path.join(tmpdir, "vault.db")
@@ -121,31 +121,118 @@ def test_auth_screen_lockout_countdown_and_page_safety(qapp):
         screen = AuthScreen(fe, km, sm, bio_repo)
         screen._switch_to_page(1)
 
-        # Fail PIN 3 times to trigger lockout
+        # Fail password 3 times to trigger lockout
         for _ in range(3):
-            screen.pin_input.setText("BadPin")
-            screen._handle_pin_submit()
+            screen.password_input.setText("BadPwd1!")
+            screen._handle_password_submit()
 
         is_locked, remaining = sm.is_locked_out()
         assert is_locked
         assert remaining > 0
-        assert "Đăng nhập sai quá nhiều lần" in screen.pin_status.text()
-        assert not screen.pin_input.isEnabled()
-        assert not screen.submit_pin_btn.isEnabled()
+        assert "Đăng nhập sai quá nhiều lần" in screen.password_status.text()
+        assert not screen.password_input.isEnabled()
+        assert not screen.submit_password_btn.isEnabled()
 
         # Simulate lockout tick while on page 1
         screen._check_lockout_tick()
-        assert "Đăng nhập sai quá nhiều lần" in screen.pin_status.text()
+        assert "Đăng nhập sai quá nhiều lần" in screen.password_status.text()
 
-        # Simulate lockout expiration while user is on PIN page
+        # Simulate lockout expiration while user is on password page
         sm._lockout_until = 0.0
         screen._check_lockout_tick()
         # Verify controls re-enabled
-        assert screen.pin_input.isEnabled()
-        assert screen.submit_pin_btn.isEnabled()
-        assert screen.pin_status.text() == ""
-        # CRUCIAL: Camera must NOT have been started since user is still on PIN page!
+        assert screen.password_input.isEnabled()
+        assert screen.submit_password_btn.isEnabled()
+        assert screen.password_status.text() == ""
+        # CRUCIAL: Camera must NOT have been started since user is still on password page!
         assert not screen.camera_timer.isActive()
+
+
+def test_register_screen_password_policy_validation(qapp, monkeypatch):
+    """Verifies RegisterScreen enforces password policy before proceeding to face capture."""
+    from ui.register_screen import RegisterScreen
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        km = KeyManager(os.path.join(tmpdir, "vault.keys"))
+        dbm = DBManager(os.path.join(tmpdir, "vault.db"))
+        fe = FaceEngine()
+        screen = RegisterScreen(fe, km, dbm)
+        monkeypatch.setattr(screen, "_start_camera", lambda: None)
+
+        # Reject weak password missing special char / too short / spaces
+        for weak in ("123456", "Abcdef12", "Abcdefgh!", "Abc 1234!"):
+            screen.password_input.setText(weak)
+            screen.password_confirm.setText(weak)
+            screen._validate_and_proceed_to_face()
+            assert screen.stack.currentIndex() == 0
+            assert screen.password_error.text() != ""
+
+        # Reject confirmation mismatch
+        screen.password_input.setText("Vault2026!")
+        screen.password_confirm.setText("Vault2027!")
+        screen._validate_and_proceed_to_face()
+        assert screen.stack.currentIndex() == 0
+        assert "không khớp" in screen.password_error.text()
+
+        # Accept valid password
+        screen.password_input.setText("Vault2026!")
+        screen.password_confirm.setText("Vault2026!")
+        screen._validate_and_proceed_to_face()
+        assert screen.stack.currentIndex() == 1
+        assert screen.password_error.text() == ""
+        assert screen._temp_password == "Vault2026!"
+        screen.close()
+
+
+def test_startup_prompts_new_password_for_legacy_v2_vault(qapp, monkeypatch):
+    """Verifies startup routes legacy V2 PIN vault to mandatory SetupPasswordScreen."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        km = KeyManager(os.path.join(tmpdir, "vault.keys"))
+        mk = os.urandom(32)
+        payload = km._build_dual_slot_payload(
+            mk=mk,
+            secret="123456",
+            magic=KeyManager.KEY_FILE_MAGIC_V2,
+            aad=b"PVLT_PIN_V2",
+            verifier_msg=b"PVLT_PIN_VERIFIER",
+        )
+        km._atomic_write_key_store(payload)
+
+        # Keep track of original KEK before launching MainWindow
+        assert km.unlock_with_dpapi() is True
+        original_kek = km.kek
+        km.lock()
+
+        win = MainWindow(vault_data_dir=tmpdir)
+        monkeypatch.setattr(win.auth_screen, "start_camera", lambda: None)
+
+        # Startup MUST route to setup_password_screen because no V3 password exists yet
+        assert win.stack.currentWidget() == win.setup_password_screen
+        assert not win.key_manager.has_password_configured()
+
+        # Weak password rejected
+        win.setup_password_screen.password_input.setText("123456")
+        win.setup_password_screen.password_confirm.setText("123456")
+        win.setup_password_screen._handle_save_password()
+        assert win.stack.currentWidget() == win.setup_password_screen
+        assert win.setup_password_screen.error_label.text() != ""
+
+        # Valid password upgrades V2 -> V3 and routes to AuthScreen
+        win.setup_password_screen.password_input.setText("StrongPwd9!")
+        win.setup_password_screen.password_confirm.setText("StrongPwd9!")
+        win.setup_password_screen._handle_save_password()
+
+        assert win.key_manager.has_password_configured()
+        assert win.stack.currentWidget() == win.auth_screen
+
+        # Unlock via AuthScreen with the newly saved password preserves KEK & opens vault
+        win.auth_screen._switch_to_page(1)
+        win.auth_screen.password_input.setText("StrongPwd9!")
+        win.auth_screen._handle_password_submit()
+        assert win.session_manager.is_authenticated
+        assert win.key_manager.kek == original_kek
+        assert win.stack.currentWidget() == win.vault_screen
+        win.close()
 
 
 def test_auth_screen_anti_spoofing_workflow(qapp, monkeypatch):
@@ -273,6 +360,58 @@ def test_auth_screen_worker_frame_and_restart(qapp):
         assert "20.0 cm" in screen.status_label.text()
 
         screen.stop_camera(wait_forever=True)
+
+
+def test_settings_dialog_reenroll_face_workflow(qapp, monkeypatch):
+    """Verifies SettingsDialog exposes face re-enrollment button and ReEnrollFaceDialog replaces embedding."""
+    import numpy as np
+    from PySide6.QtWidgets import QMessageBox
+    from ui.settings_dialog import SettingsDialog, ReEnrollFaceDialog
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        km = KeyManager(os.path.join(tmpdir, "vault.keys"))
+        km.initialize_vault("SettingsTest123!")
+
+        dbm = DBManager(os.path.join(tmpdir, "vault.db"))
+        dbm.connect(km.db_key_hex)
+        bio_repo = BiometricRepository(dbm)
+
+        # Enroll old embedding
+        old_emb = np.ones((1, 128), dtype=np.float32) * 0.25
+        bio_repo.save_embedding("Chủ sở hữu", old_emb.tobytes(), km.bio_key)
+        assert len(bio_repo.load_all_embeddings(km.bio_key)) == 1
+
+        sm = SessionManager()
+        fe = FaceEngine()
+        settings_dlg = SettingsDialog(sm, dbm, key_manager=km, face_engine=fe)
+        assert hasattr(settings_dlg, "reenroll_face_btn")
+        assert settings_dlg.reenroll_face_btn.isEnabled()
+
+        # Verify ReEnrollFaceDialog captures and replaces embedding atomically
+        reenroll_dlg = ReEnrollFaceDialog(fe, km, dbm)
+        new_emb = np.ones((1, 128), dtype=np.float32) * 0.75
+        reenroll_dlg._candidate_face_embedding = new_emb.copy()
+
+        monkeypatch.setattr(QMessageBox, "information", lambda *args, **kwargs: QMessageBox.Ok)
+        reenroll_dlg._save_new_face()
+
+        # Verify candidate was wiped and DB now holds only the new embedding
+        assert reenroll_dlg._candidate_face_embedding is None
+        profiles = bio_repo.load_all_embeddings(km.bio_key)
+        assert len(profiles) == 1
+        assert profiles[0]["embedding_bytes"] == new_emb.tobytes()
+
+        # Verify audit log recorded BIOMETRIC_REENROLL
+        settings_dlg._refresh_audit_logs()
+        events = [
+            settings_dlg.audit_table.item(r, 1).text()
+            for r in range(settings_dlg.audit_table.rowCount())
+        ]
+        assert "BIOMETRIC_REENROLL" in events
+
+        dbm.close()
+        km.lock()
+
 
 
 

@@ -25,7 +25,7 @@ from database.db_manager import DBManager
 from database.repositories import BiometricRepository
 from media.player import MediaPlaybackManager
 from ui.auth_screen import AuthScreen
-from ui.register_screen import RegisterScreen
+from ui.register_screen import RegisterScreen, SetupPasswordScreen
 from ui.vault_screen import VaultScreen
 from ui.styles import DARK_THEME_QSS
 from vault.vault_service import VaultService
@@ -119,23 +119,38 @@ class MainWindow(QMainWindow):
         self.register_screen.registration_completed.connect(self._on_registration_completed)
         self.stack.addWidget(self.register_screen)
 
-        # 2: Vault Screen
+        # 2: Setup Password Screen (for vaults lacking a V3 fallback password)
+        self.setup_password_screen = SetupPasswordScreen(self.key_manager, self)
+        self.setup_password_screen.password_configured.connect(self._on_password_configured)
+        self.stack.addWidget(self.setup_password_screen)
+
+        # 3: Vault Screen
         self.vault_screen = VaultScreen(
             self.vault_service,
             self.session_manager,
             self.playback_manager,
             self,
+            face_engine=self.face_engine,
+            anti_spoof_engine=self.anti_spoof_engine,
         )
         self.vault_screen.request_lock.connect(self.lock_vault)
         self.stack.addWidget(self.vault_screen)
 
     def _route_initial_screen(self) -> None:
-        """Determines if the vault is new (requires setup) or enrolled (login)."""
+        """Determines if the vault is new, missing a V3 password, or ready for login."""
         if not self.key_manager.is_initialized():
             self.stack.setCurrentWidget(self.register_screen)
+        elif not self.key_manager.has_password_configured():
+            self.setup_password_screen.reset_state()
+            self.stack.setCurrentWidget(self.setup_password_screen)
         else:
             self.stack.setCurrentWidget(self.auth_screen)
             self.auth_screen.start_camera()
+
+    def _on_password_configured(self) -> None:
+        """Proceeds to biometric/password authentication after a password has been created."""
+        self.auth_screen.reset_state()
+        self.stack.setCurrentWidget(self.auth_screen)
 
     def _on_registration_completed(self) -> None:
         # After registration, vault is already initialized and unlocked!

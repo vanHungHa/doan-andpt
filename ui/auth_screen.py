@@ -1,6 +1,6 @@
 """
 Facial Authentication Screen with Webcam Live Feed,
-Active Liveness Challenge Guidance, and PIN Fallback.
+Active Liveness Challenge Guidance, and Fallback Password Login.
 """
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from auth.session import SessionManager
 from crypto.key_manager import KeyManager
 from database.repositories import BiometricRepository
 from ui.camera_worker import AuthCameraWorker
+from ui.register_screen import _create_password_input_row
 
 
 class AuthPhase(enum.Enum):
@@ -151,69 +152,53 @@ class AuthScreen(QWidget):
         self.retry_btn.clicked.connect(self._restart_liveness)
         btn_row.addWidget(self.retry_btn)
 
-        self.switch_to_pin_btn = QPushButton("Dùng mã PIN dự phòng")
-        self.switch_to_pin_btn.clicked.connect(lambda: self._switch_to_page(1))
-        btn_row.addWidget(self.switch_to_pin_btn)
+        self.switch_to_password_btn = QPushButton("Dùng mật khẩu dự phòng")
+        self.switch_to_password_btn.clicked.connect(lambda: self._switch_to_page(1))
+        btn_row.addWidget(self.switch_to_password_btn)
         face_layout.addLayout(btn_row)
 
         self.stack.addWidget(face_page)
 
-        # Page 1: PIN Fallback
-        pin_page = QWidget()
-        pin_layout = QVBoxLayout(pin_page)
-        pin_layout.setAlignment(Qt.AlignCenter)
-        pin_layout.setSpacing(16)
+        # Page 1: Fallback Password
+        pwd_page = QWidget()
+        pwd_layout = QVBoxLayout(pwd_page)
+        pwd_layout.setAlignment(Qt.AlignCenter)
+        pwd_layout.setSpacing(16)
 
-        pin_icon = QLabel("🔐")
-        pin_icon.setStyleSheet("font-size: 48px;")
-        pin_icon.setAlignment(Qt.AlignCenter)
-        pin_layout.addWidget(pin_icon)
+        pwd_icon = QLabel("🔐")
+        pwd_icon.setStyleSheet("font-size: 48px;")
+        pwd_icon.setAlignment(Qt.AlignCenter)
+        pwd_layout.addWidget(pwd_icon)
 
-        pin_desc = QLabel("Nhập mã Master PIN được thiết lập khi khởi tạo kho:")
-        pin_desc.setStyleSheet("color: #94A3B8; font-size: 13px;")
-        pin_desc.setAlignment(Qt.AlignCenter)
-        pin_layout.addWidget(pin_desc)
+        pwd_desc = QLabel("Nhập mật khẩu dự phòng đã thiết lập cho kho dữ liệu:")
+        pwd_desc.setStyleSheet("color: #94A3B8; font-size: 13px;")
+        pwd_desc.setAlignment(Qt.AlignCenter)
+        pwd_layout.addWidget(pwd_desc)
 
-        self.pin_input = QLineEdit()
-        self.pin_input.setEchoMode(QLineEdit.Password)
-        self.pin_input.setPlaceholderText("Nhập mã PIN dự phòng...")
-        self.pin_input.setFixedHeight(42)
-        self.pin_input.returnPressed.connect(self._handle_pin_submit)
-
-        self.pin_toggle_btn = QPushButton("👁")
-        self.pin_toggle_btn.setFixedSize(42, 42)
-        self.pin_toggle_btn.setToolTip("Hiện / Ẩn mã PIN")
-        self.pin_toggle_btn.setCursor(Qt.PointingHandCursor)
-        self.pin_toggle_btn.setStyleSheet(
-            "QPushButton { background-color: #1E293B; border: 1px solid #334155; border-radius: 6px; font-size: 16px; }"
-            "QPushButton:hover { background-color: #334155; border-color: #38BDF8; }"
+        self.password_input, self.password_toggle_btn, pwd_input_row = _create_password_input_row(
+            "Nhập mật khẩu dự phòng...",
+            "Hiện / Ẩn mật khẩu",
         )
-        self.pin_toggle_btn.setCheckable(True)
-        self.pin_toggle_btn.toggled.connect(self._toggle_pin_visibility)
+        self.password_input.returnPressed.connect(self._handle_password_submit)
+        pwd_layout.addLayout(pwd_input_row)
 
-        pin_input_row = QHBoxLayout()
-        pin_input_row.setSpacing(6)
-        pin_input_row.addWidget(self.pin_input)
-        pin_input_row.addWidget(self.pin_toggle_btn)
-        pin_layout.addLayout(pin_input_row)
+        self.password_status = QLabel("")
+        self.password_status.setStyleSheet("color: #EF4444; font-size: 12px;")
+        self.password_status.setAlignment(Qt.AlignCenter)
+        pwd_layout.addWidget(self.password_status)
 
-        self.pin_status = QLabel("")
-        self.pin_status.setStyleSheet("color: #EF4444; font-size: 12px;")
-        self.pin_status.setAlignment(Qt.AlignCenter)
-        pin_layout.addWidget(self.pin_status)
-
-        pin_btn_row = QHBoxLayout()
-        self.submit_pin_btn = QPushButton("Mở khóa bằng PIN")
-        self.submit_pin_btn.setObjectName("primaryBtn")
-        self.submit_pin_btn.clicked.connect(self._handle_pin_submit)
-        pin_btn_row.addWidget(self.submit_pin_btn)
+        pwd_btn_row = QHBoxLayout()
+        self.submit_password_btn = QPushButton("Mở khóa bằng mật khẩu")
+        self.submit_password_btn.setObjectName("primaryBtn")
+        self.submit_password_btn.clicked.connect(self._handle_password_submit)
+        pwd_btn_row.addWidget(self.submit_password_btn)
 
         self.back_to_face_btn = QPushButton("Quay lại quét khuôn mặt")
         self.back_to_face_btn.clicked.connect(lambda: self._switch_to_page(0))
-        pin_btn_row.addWidget(self.back_to_face_btn)
-        pin_layout.addLayout(pin_btn_row)
+        pwd_btn_row.addWidget(self.back_to_face_btn)
+        pwd_layout.addLayout(pwd_btn_row)
 
-        self.stack.addWidget(pin_page)
+        self.stack.addWidget(pwd_page)
         card_layout.addWidget(self.stack)
 
         main_layout.addWidget(card, alignment=Qt.AlignCenter)
@@ -266,6 +251,12 @@ class AuthScreen(QWidget):
             else:
                 worker.deleteLater()
 
+        if wait_forever:
+            for retiring in list(self._retiring_workers):
+                retiring.stop(wait_forever=True)
+                if not retiring.isRunning():
+                    self._retire_worker(retiring)
+
         if self.cap is not None and self.cap.isOpened():
             self.cap.release()
             self.cap = None
@@ -306,18 +297,10 @@ class AuthScreen(QWidget):
         if token == self._restart_token:
             self._restart_liveness()
 
-    def _toggle_pin_visibility(self, visible: bool) -> None:
-        if visible:
-            self.pin_input.setEchoMode(QLineEdit.Normal)
-            self.pin_toggle_btn.setText("🔒")
-        else:
-            self.pin_input.setEchoMode(QLineEdit.Password)
-            self.pin_toggle_btn.setText("👁")
-
     def reset_state(self) -> None:
         """Reset auth screen state, switch to face page, clear inputs."""
-        self.pin_input.clear()
-        self.pin_status.setText("")
+        self.password_input.clear()
+        self.password_status.setText("")
         self._switch_to_page(0)
 
     def _switch_to_page(self, index: int) -> None:
@@ -330,16 +313,16 @@ class AuthScreen(QWidget):
                 self.status_label.setText(f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {remaining}s...")
         else:
             self.stop_camera()
-            self.pin_input.clear()
+            self.password_input.clear()
             if is_locked:
-                self.pin_status.setText(f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {remaining}s...")
-                self.pin_input.setEnabled(False)
-                self.submit_pin_btn.setEnabled(False)
+                self.password_status.setText(f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {remaining}s...")
+                self.password_input.setEnabled(False)
+                self.submit_password_btn.setEnabled(False)
             else:
-                self.pin_status.setText("")
-                self.pin_input.setEnabled(True)
-                self.submit_pin_btn.setEnabled(True)
-                self.pin_input.setFocus()
+                self.password_status.setText("")
+                self.password_input.setEnabled(True)
+                self.submit_password_btn.setEnabled(True)
+                self.password_input.setFocus()
 
     def _on_worker_error(self, message: str) -> None:
         self.stop_camera()
@@ -526,10 +509,10 @@ class AuthScreen(QWidget):
         )
         msg = f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {duration_sec}s..."
         self.status_label.setText(msg)
-        self.pin_status.setText(msg)
+        self.password_status.setText(msg)
         self.retry_btn.setEnabled(False)
-        self.submit_pin_btn.setEnabled(False)
-        self.pin_input.setEnabled(False)
+        self.submit_password_btn.setEnabled(False)
+        self.password_input.setEnabled(False)
         self.lockout_timer.start(1000)
 
     def _check_lockout_tick(self) -> None:
@@ -537,13 +520,13 @@ class AuthScreen(QWidget):
         if is_locked:
             msg = f"Đăng nhập sai quá nhiều lần. Vui lòng chờ {remaining}s..."
             self.status_label.setText(msg)
-            self.pin_status.setText(msg)
+            self.password_status.setText(msg)
         else:
             self.lockout_timer.stop()
             self.retry_btn.setEnabled(True)
-            self.submit_pin_btn.setEnabled(True)
-            self.pin_input.setEnabled(True)
-            self.pin_status.setText("")
+            self.submit_password_btn.setEnabled(True)
+            self.password_input.setEnabled(True)
+            self.password_status.setText("")
             self.challenge_banner.setStyleSheet(
                 "background-color: #1E293B; color: #38BDF8; font-weight: bold; font-size: 14px; "
                 "padding: 10px; border-radius: 8px; border: 1px solid #334155;"
@@ -553,35 +536,35 @@ class AuthScreen(QWidget):
                 self._restart_liveness()
                 self.start_camera()
             else:
-                self.pin_input.setFocus()
+                self.password_input.setFocus()
 
-    def _handle_pin_submit(self) -> None:
-        entered_pin = self.pin_input.text().strip()
-        if not entered_pin:
-            self.pin_status.setText("Vui lòng nhập mã PIN.")
+    def _handle_password_submit(self) -> None:
+        entered_password = self.password_input.text()
+        if not entered_password:
+            self.password_status.setText("Vui lòng nhập mật khẩu.")
             return
 
         is_locked, remaining = self.session_manager.is_locked_out()
         if is_locked:
-            self.pin_status.setText(f"Hệ thống đang bị tạm khóa. Chờ {remaining}s...")
+            self.password_status.setText(f"Hệ thống đang bị tạm khóa. Chờ {remaining}s...")
             return
 
         try:
-            unlocked = self.key_manager.verify_and_unlock_with_pin(entered_pin)
+            unlocked = self.key_manager.verify_and_unlock_with_password(entered_password)
             if unlocked:
                 # Ensure database is connected
                 if not self.bio_repo.db.is_connected:
                     self.bio_repo.db.connect(self.key_manager.db_key_hex)
-                self.pin_input.clear()
-                self.pin_status.setText("")
-                self.session_manager.record_successful_login("MasterPIN_User")
-                self.login_success.emit("MasterPIN_User")
+                self.password_input.clear()
+                self.password_status.setText("")
+                self.session_manager.record_successful_login("MasterPassword_User")
+                self.login_success.emit("MasterPassword_User")
             else:
                 triggered, duration = self.session_manager.record_failed_attempt()
                 if triggered:
                     self._apply_lockout_ui(duration)
                 else:
-                    self.pin_status.setText("Mã PIN không chính xác! Vui lòng thử lại.")
+                    self.password_status.setText("Mật khẩu không chính xác! Vui lòng thử lại.")
         except Exception as e:
-            self.pin_status.setText(f"Lỗi mở khóa: {str(e)}")
+            self.password_status.setText(f"Lỗi mở khóa: {str(e)}")
 

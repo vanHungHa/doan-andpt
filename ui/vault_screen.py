@@ -29,6 +29,8 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal, QSize
 from PySide6.QtGui import QPixmap, QImage, QIcon, QAction
 
+from auth.anti_spoof import AntiSpoofEngine
+from auth.face_engine import FaceEngine
 from auth.session import SessionManager
 from database.db_manager import DBManager
 from database.repositories import MediaItem, Album
@@ -140,11 +142,15 @@ class VaultScreen(QWidget):
         session_manager: SessionManager,
         playback_manager: MediaPlaybackManager,
         parent: Optional[QWidget] = None,
+        face_engine: Optional[FaceEngine] = None,
+        anti_spoof_engine: Optional[AntiSpoofEngine] = None,
     ):
         super().__init__(parent)
         self.vault_service = vault_service
         self.session_manager = session_manager
         self.playback_manager = playback_manager
+        self.face_engine = face_engine
+        self.anti_spoof_engine = anti_spoof_engine
 
         self.current_album_id: Optional[int] = None
         self._init_ui()
@@ -442,6 +448,13 @@ class VaultScreen(QWidget):
                 QMessageBox.warning(self, "Lỗi tạo Album", f"Không thể tạo album: {str(e)}")
 
     def _open_settings(self) -> None:
-        dialog = SettingsDialog(self.session_manager, self.vault_service.db_manager, self)
+        dialog = SettingsDialog(
+            self.session_manager,
+            self.vault_service.db_manager,
+            self,
+            key_manager=self.vault_service.key_manager,
+            face_engine=self.face_engine,
+            anti_spoof_engine=self.anti_spoof_engine,
+        )
         dialog.exec()
 
