@@ -6,6 +6,11 @@ block_cipher = None
 datas = [
     ('models/face_detection_yunet_2023mar.onnx', 'models'),
     ('models/face_recognition_sface_2021dec.onnx', 'models'),
+    ('assets/app_icon.ico', 'assets'),
+    ('assets/app_icon.png', 'assets'),
+    ('assets/app_icon.svg', 'assets'),
+    ('assets/chevron_dark.svg', 'assets'),
+    ('assets/chevron_light.svg', 'assets'),
 ]
 
 hiddenimports = [
@@ -45,6 +50,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name='PrivateVault',
+    icon='assets/app_icon.ico',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

@@ -8,7 +8,7 @@ import pytest
 
 from unittest import mock
 import win32crypt
-from crypto.key_manager import KeyManager, KeyManagerError, VaultLockedError
+from crypto.key_manager import KeyManager, KeyManagerError, VaultLockedError, validate_password_policy
 from crypto.file_cipher import FileCipher, TamperedDataError, InvalidFileFormatError
 
 
@@ -45,9 +45,10 @@ def test_dpapi_vault_initialization_and_unlock():
         assert not km.is_initialized()
         assert not km.is_unlocked
 
-        # Initialize with PIN
-        km.initialize_vault(master_pin="SecretPIN123!")
+        # Initialize with Fallback Password
+        km.initialize_vault(master_pin="SecretPwd12!")
         assert km.is_initialized()
+        assert km.has_password_configured()
         assert km.is_unlocked
         assert len(km.kek) == 32
         assert len(km.bio_key) == 32
@@ -64,13 +65,13 @@ def test_dpapi_vault_initialization_and_unlock():
         assert success is True
         assert km.is_unlocked
 
-        # Lock and unlock with PIN
+        # Lock and unlock with Password
         km.lock()
         assert not km.is_unlocked
-        assert km.verify_and_unlock_with_pin("WrongPIN") is False
+        assert km.verify_and_unlock_with_password("WrongPwd1!") is False
         assert not km.is_unlocked
 
-        assert km.verify_and_unlock_with_pin("SecretPIN123!") is True
+        assert km.verify_and_unlock_with_password("SecretPwd12!") is True
         assert km.is_unlocked
 
 
@@ -159,16 +160,48 @@ def test_file_cipher_wrong_kek():
             FileCipher.decrypt_to_file(enc_file, kek2, dec_file)
 
 
-def test_dual_slot_v2_pin_unlock_without_dpapi():
-    """Verify that Master PIN can unlock V2 key envelope even when DPAPI completely fails."""
+def test_validate_password_policy():
+    """Verify standard complexity rules: 8-15 chars, upper, lower, digit, special, no spaces."""
+    invalid_cases = [
+        "",                  # empty
+        "Ab1!xyz",           # 7 chars (too short)
+        "Abcdef12!@#45678",  # 16 chars (too long)
+        "abcdef12!",         # missing uppercase
+        "ABCDEF12!",         # missing lowercase
+        "Abcdefgh!",         # missing digit
+        "Abcdef12",          # missing special character
+        "Abcd 123!",         # contains whitespace
+    ]
+    for pwd in invalid_cases:
+        ok, msg = validate_password_policy(pwd)
+        assert not ok, f"Expected invalid for {pwd!r}"
+        assert msg
+
+    valid_cases = [
+        "Vault2026!",        # 10 chars
+        "P@ssw0rd",          # 8 chars (lower bound)
+        "A1!bcdefghijk9$",   # 15 chars (upper bound)
+    ]
+    for pwd in valid_cases:
+        ok, msg = validate_password_policy(pwd)
+        assert ok, f"Expected valid for {pwd!r}, got error: {msg}"
+        assert msg == ""
+
+
+def test_dual_slot_v3_password_unlock_without_dpapi():
+    """Verify that Fallback Password can unlock V3 key envelope even when DPAPI completely fails."""
     with tempfile.TemporaryDirectory() as tmpdir:
         key_store = os.path.join(tmpdir, "vault.keys")
         km = KeyManager(key_store)
 
-        # Initialize writes V2 envelope
-        km.initialize_vault(master_pin="EmergencyPin999!")
+        # Initialize writes V3 envelope
+        km.initialize_vault(master_pin="EmergPwd99!")
+        assert km.has_password_configured()
         original_kek = km.kek
         km.lock()
+
+        with open(key_store, "rb") as f:
+            assert f.read(8) == KeyManager.KEY_FILE_MAGIC_V3
 
         # Simulate foreign machine or DPAPI failure
         with mock.patch("win32crypt.CryptUnprotectData", side_effect=Exception("DPAPI inaccessible")):
@@ -176,11 +209,11 @@ def test_dual_slot_v2_pin_unlock_without_dpapi():
             with pytest.raises(KeyManagerError):
                 km.unlock_with_dpapi()
 
-            # PIN unlock MUST succeed without DPAPI
-            assert km.verify_and_unlock_with_pin("WrongPin") is False
+            # Password unlock MUST succeed without DPAPI
+            assert km.verify_and_unlock_with_password("WrongPwd1!") is False
             assert not km.is_unlocked
 
-            assert km.verify_and_unlock_with_pin("EmergencyPin999!") is True
+            assert km.verify_and_unlock_with_password("EmergPwd99!") is True
             assert km.is_unlocked
             assert km.kek == original_kek
 
@@ -210,21 +243,104 @@ def test_v1_to_v2_migration_and_compatibility():
             f.write(struct.pack(">I", len(dpapi_blob)))
             f.write(dpapi_blob)
 
+        assert km.is_initialized()
+        assert not km.has_password_configured()
+
         # Test DPAPI unlock on V1
         assert km.unlock_with_dpapi() is True
         assert km.is_unlocked
         km.lock()
 
-        # Test PIN unlock on V1 and check auto-upgrade
+        # Test legacy PIN unlock on V1 and check auto-upgrade
         with open(key_store, "rb") as f:
             assert f.read(8) == KeyManager.KEY_FILE_MAGIC_V1
 
-        assert km.verify_and_unlock_with_pin("WrongPin") is False
-        assert km.verify_and_unlock_with_pin("LegacyPin123!") is True
+        assert km.verify_and_unlock_with_password("WrongPin") is False
+        assert km.verify_and_unlock_with_password("LegacyPin123!") is True
         assert km.is_unlocked
 
-        # Check that file has now been upgraded to V2
+        # Check that file has now been upgraded to V2 (still requires V3 password creation)
         with open(key_store, "rb") as f:
             assert f.read(8) == KeyManager.KEY_FILE_MAGIC_V2
+        assert not km.has_password_configured()
+
+
+def test_legacy_v2_upgrade_to_v3_password_preserves_kek():
+    """Verify upgrading a legacy V2 PIN keystore to V3 password keeps the exact Master Key."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        key_store = os.path.join(tmpdir, "vault.keys")
+        km = KeyManager(key_store)
+
+        mk = os.urandom(32)
+        payload = km._build_dual_slot_payload(
+            mk=mk,
+            secret="123456",
+            magic=KeyManager.KEY_FILE_MAGIC_V2,
+            aad=b"PVLT_PIN_V2",
+            verifier_msg=b"PVLT_PIN_VERIFIER",
+        )
+        km._atomic_write_key_store(payload)
+
+        assert km.is_initialized()
+        assert not km.has_password_configured()
+
+        # Capture original KEK via DPAPI
+        assert km.unlock_with_dpapi() is True
+        original_kek = km.kek
+        km.lock()
+
+        # Reject weak password
+        with pytest.raises(KeyManagerError):
+            km.set_fallback_password("123456")
+
+        # Upgrade to compliant V3 password
+        km.set_fallback_password("NewPass2026!")
+        assert km.has_password_configured()
+        assert not km.is_unlocked
+
+        # Legacy PIN no longer unlocks; new password unlocks with identical KEK
+        assert km.verify_and_unlock_with_password("123456") is False
+        assert km.verify_and_unlock_with_password("NewPass2026!") is True
+        assert km.kek == original_kek
+        km.lock()
+
+        # Also works when DPAPI fails using current_secret
+        with mock.patch("win32crypt.CryptUnprotectData", side_effect=Exception("DPAPI inaccessible")):
+            km.set_fallback_password("AnotherPwd2!", current_secret="NewPass2026!")
+            assert km.verify_and_unlock_with_password("NewPass2026!") is False
+            assert km.verify_and_unlock_with_password("AnotherPwd2!") is True
+            assert km.kek == original_kek
+
+
+def test_change_fallback_password_verification_and_kek_preservation():
+    """Verify change_fallback_password requires valid current password and keeps session intact."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        km = KeyManager(os.path.join(tmpdir, "vault.keys"))
+        km.initialize_vault("InitialPwd1!")
+        original_kek = km.kek
+
+        # Wrong current password fails and keeps vault unlocked
+        with pytest.raises(KeyManagerError):
+            km.change_fallback_password("WrongPwd1!", "UpdatedPwd2!")
+        assert km.is_unlocked
+
+        # Weak new password fails
+        with pytest.raises(KeyManagerError):
+            km.change_fallback_password("InitialPwd1!", "weak")
+
+        # Same password rejected
+        with pytest.raises(KeyManagerError):
+            km.change_fallback_password("InitialPwd1!", "InitialPwd1!")
+
+        # Valid change preserves KEK and active unlocked state
+        km.change_fallback_password("InitialPwd1!", "UpdatedPwd2!")
+        assert km.is_unlocked
+        assert km.kek == original_kek
+
+        km.lock()
+        assert km.verify_and_unlock_with_password("InitialPwd1!") is False
+        assert km.verify_and_unlock_with_password("UpdatedPwd2!") is True
+        assert km.kek == original_kek
+
 
 

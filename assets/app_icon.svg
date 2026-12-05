@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="shieldGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#2563EB" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#0F295C" stop-opacity="0.96"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7DD3FC"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer squircle badge -->
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bgGrad)" stroke="#38BDF8" stroke-opacity="0.45" stroke-width="4"/>
+
+  <!-- Protective vault shield -->
+  <path d="M 128 40 L 198 68 V 126 C 198 171 168 202 128 218 C 88 202 58 171 58 126 V 68 Z"
+        fill="url(#shieldGrad)" stroke="url(#accentGrad)" stroke-width="5.5" stroke-linejoin="round"/>
+
+  <!-- Subtle camera/face-scan corner brackets inside shield -->
+  <g stroke="#7DD3FC" stroke-width="4.5" stroke-linecap="round" fill="none" opacity="0.85">
+    <path d="M 82 95 V 83 H 94"/>
+    <path d="M 162 83 H 174 V 95"/>
+    <path d="M 82 162 V 174 H 94"/>
+    <path d="M 162 174 H 174 V 162"/>
+  </g>
+
+  <!-- Padlock shackle -->
+  <path d="M 108 120 V 105 A 20 20 0 0 1 148 105 V 120"
+        fill="none" stroke="#E0F2FE" stroke-width="8" stroke-linecap="round"/>
+
+  <!-- Padlock body -->
+  <rect x="96" y="118" width="64" height="48" rx="12" fill="#F8FAFC"/>
+
+  <!-- Lens / keyhole accent -->
+  <circle cx="128" cy="142" r="10" fill="#0F172A"/>
+  <circle cx="128" cy="142" r="5" fill="#38BDF8"/>
+</svg>
