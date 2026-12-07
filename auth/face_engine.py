@@ -16,6 +16,7 @@ import cv2
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
 
+from auth.paths import resolve_resource_path
 from crypto.secure_memory import zero_memory
 
 
@@ -59,8 +60,8 @@ class FaceEngine:
         score_threshold: float = 0.85,
         nms_threshold: float = 0.3,
     ):
-        self.detector_model_path = detector_model_path
-        self.recognizer_model_path = recognizer_model_path
+        self.detector_model_path = resolve_resource_path(detector_model_path)
+        self.recognizer_model_path = resolve_resource_path(recognizer_model_path)
         self.score_threshold = score_threshold
         self.nms_threshold = nms_threshold
 

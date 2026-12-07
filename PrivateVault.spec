@@ -6,6 +6,7 @@ block_cipher = None
 datas = [
     ('models/face_detection_yunet_2023mar.onnx', 'models'),
     ('models/face_recognition_sface_2021dec.onnx', 'models'),
+    ('models/2.7_80x80_MiniFASNetV2.onnx', 'models'),
     ('assets/app_icon.ico', 'assets'),
     ('assets/app_icon.png', 'assets'),
     ('assets/app_icon.svg', 'assets'),

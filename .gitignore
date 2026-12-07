@@ -8,10 +8,15 @@ vault_data/
 *.keys
 *.enc
 *.tmp
+*.tmp_*
 *.tmp_dec
 *.tmp_enc
 pvlt_temp_*
 temp_playback/
+ui_prefs.json
+.env
+.env.*
+!.env.example
 
 # --- CƠ SỞ DỮ LIỆU & LOGS ---
 *.db
@@ -20,28 +25,31 @@ temp_playback/
 *.sqlite
 *.sqlite3
 *.log
+logs/
 
 # --- PYTHON BYTECODE & CACHE ---
 __pycache__/
 *.py[cod]
 *$py.class
 *.pyd
+pip-wheel-metadata/
 
 # --- MÔI TRƯỜNG ẢO (VIRTUAL ENVIRONMENTS) ---
 .venv/
+.venv*/
 venv/
+venv*/
 ENV/
 env/
+env*/
 env.bak/
 venv.bak/
-bin/
-include/
-lib/
-Lib/
-Scripts/
+pyvenv.cfg
 
 # --- TESTING & COVERAGE ---
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
 .coverage
 .coverage.*
 htmlcov/

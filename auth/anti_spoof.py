@@ -52,6 +52,9 @@ class AntiSpoofResult:
     message: str                   # User-facing guidance string
 
 
+from auth.paths import resolve_resource_path
+
+
 class AntiSpoofEngine:
     """
     MiniFASNetV2 Anti-Spoofing Classifier.
@@ -77,7 +80,7 @@ class AntiSpoofEngine:
         crop_scale: float = 2.7,
         intra_op_threads: int = 2,
     ):
-        self.model_path = model_path
+        self.model_path = resolve_resource_path(model_path)
         self.real_threshold = real_threshold
         self.fake_threshold = fake_threshold
         self.required_real_frames = required_real_frames
