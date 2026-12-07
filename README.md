@@ -41,53 +41,65 @@
 
 ---
 
-## 4. Hướng dẫn cài đặt & Chạy ứng dụng
+## 4. Hướng dẫn cài đặt & Chạy ứng dụng trên máy mới
 
-### 4.1. Yêu cầu hệ thống
-- Hệ điều hành: Windows 10 / 11 (64-bit).
-- Python: 3.10, 3.11 hoặc 3.12 (64-bit).
-- Webcam máy tính (tích hợp hoặc USB).
+### 4.1. Yêu cầu hệ thống & Runtime
+- **Hệ điều hành:** Windows 10 hoặc Windows 11 (**64-bit**). *(Ứng dụng sử dụng Windows DPAPI và DirectShow camera nên hiện chỉ hỗ trợ Windows).*
+- **Python:** Python **3.10, 3.11 hoặc 3.12 (64-bit)** (khuyến nghị **Python 3.12** để cài trực tiếp các gói prebuilt từ PyPI mà không cần biên dịch C++).
+- **Runtime bắt buộc trên Windows:** **Microsoft Visual C++ Redistributable 2015–2022 (x64)** — cần thiết trên các máy Windows mới cài để `PySide6`, `onnxruntime` và `opencv-python` hoạt động ổn định. Tải tại [Microsoft Supported VC++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) (`vc_redist.x64.exe`).
+- **Phần cứng:** Webcam (tích hợp hoặc USB) cho bước đăng ký khuôn mặt ban đầu và mở khóa bằng khuôn mặt.
 
-### 4.2. Cài đặt thư viện
+### 4.2. Cài đặt môi trường ảo & thư viện
+Mở PowerShell tại **thư mục gốc dự án** (nơi chứa `main.py`, `models/`, `assets/`):
+
 ```powershell
-pip install -r requirements.txt
+# 1. Tạo môi trường ảo .venv
+python -m venv .venv
+
+# 2. Nâng cấp pip và cài đặt toàn bộ thư viện
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+*(Tùy chọn)* Thư mục `models/` đã có sẵn trong repo; nếu thiếu bất kỳ file `.onnx` nào (`YuNet`, `SFace`, `MiniFASNetV2`), chạy lệnh sau để tải đủ cả 3 model:
+```powershell
+.\.venv\Scripts\python.exe scripts/download_models.py
 ```
 
 ### 4.3. Khởi chạy ứng dụng
+Luôn chạy từ **thư mục gốc dự án**:
 ```powershell
-python main.py
+.\.venv\Scripts\python.exe main.py
 ```
+- Khi chạy lần đầu trên máy mới (chưa có thư mục `vault_data/`), ứng dụng sẽ tự động mở màn hình **Thiết lập ban đầu** để bạn tạo mật khẩu dự phòng (`8–15` ký tự, gồm chữ hoa, chữ thường, số và ký tự đặc biệt) và quét khuôn mặt khởi tạo kho mới hoàn toàn.
 
 ### 4.4. Chạy kiểm thử tự động (Unit & Integration Tests)
 ```powershell
-python -m pytest tests/ -v
+.\.venv\Scripts\python.exe -m pytest tests/ -v
 ```
 
 ### 4.5. Đóng gói thành tệp thực thi (.exe) bằng PyInstaller
 ```powershell
-pyinstaller PrivateVault.spec
+.\.venv\Scripts\pyinstaller.exe PrivateVault.spec
 ```
 Tệp thực thi sau khi hoàn tất sẽ nằm tại: `dist/PrivateVault/PrivateVault.exe`.
 
-### 4.6. Hướng dẫn Publish lên GitHub
-Kho lưu trữ đã được cấu hình sẵn [`.gitignore`](file:///d:/ANDPT/.gitignore) và [`.gitattributes`](file:///d:/ANDPT/.gitattributes) để tự động ngăn chặn việc tải lên các tệp nhạy cảm (khóa `vault.keys`, tệp mã hóa `*.enc`, database `*.db`), bộ nhớ đệm Python (`__pycache__`, `.pytest_cache`) và các artifacts build (`dist/`, `build/`).
+### 4.6. Hướng dẫn Push lên GitHub
+Kho lưu trữ đã cấu hình sẵn [`.gitignore`](file:///d:/ANDPT/.gitignore) và [`.gitattributes`](file:///d:/ANDPT/.gitattributes) để:
+- **Bao gồm khi push:** toàn bộ source code, [`assets/`](file:///d:/ANDPT/assets) (icon/SVG) và [`models/`](file:///d:/ANDPT/models) (cả 3 file `.onnx`: YuNet, SFace, MiniFASNetV2) để người khác chỉ cần clone về và cài thư viện là chạy được ngay.
+- **Tự động bỏ qua:** dữ liệu kho cá nhân (`vault_data/`, `*.keys`, `*.enc`, `*.db`, `ui_prefs.json`), môi trường ảo (`.venv/`, `venv/`), bộ nhớ đệm (`__pycache__/`, `.pytest_cache/`) và artifacts build (`dist/`, `build/`).
 
-Các lệnh đẩy dự án lên GitHub:
+Các lệnh kiểm tra và đẩy dự án lên GitHub:
 ```powershell
-# 1. Thêm tất cả các tệp nguồn an toàn vào staging
+# 1. Kiểm tra trước khi add (đảm bảo không có vault_data/ hay .venv/)
+git status
+
+# 2. Thêm các tệp nguồn, assets và models vào staging
 git add .
 
-# 2. Tạo commit ban đầu
-git commit -m "feat: initial commit for Private Media Vault with facial authentication and AES-256-GCM"
-
-# 3. Đổi tên nhánh sang main
-git branch -M main
-
-# 4. Thêm remote GitHub repository của bạn
-git remote add origin https://github.com/<your-username>/<your-repo-name>.git
-
-# 5. Đẩy mã nguồn lên GitHub
-git push -u origin main
+# 3. Tạo commit và đẩy lên GitHub
+git commit -m "chore: update setup docs, model downloader, UI assets and .gitignore"
+git push
 ```
 
 ---
@@ -96,12 +108,12 @@ git push -u origin main
 
 ### 5.1. Sao lưu
 Để sao lưu an toàn kho dữ liệu, sao chép toàn bộ thư mục `vault_data/` sang thiết bị lưu trữ ngoài hoặc dịch vụ lưu trữ đám mây:
-- `vault.keys`: Chứa khóa Master Key được bọc bởi DPAPI và mã Master PIN dự phòng.
+- `vault.keys`: Chứa khóa Master Key được bọc bởi DPAPI và **Mật khẩu dự phòng** (chuẩn V3).
 - `vault.db`: Cơ sở dữ liệu SQLite mã hóa SQLCipher chứa danh mục, tên tệp và vector sinh trắc học đã mã hóa.
 - `files/*.enc`: Thư mục chứa toàn bộ ảnh và video đã mã hóa AES-256-GCM.
 
 ### 5.2. Khôi phục
 1. Cài đặt Private Vault trên máy tính mới.
 2. Sao chép thư mục `vault_data/` vào thư mục ứng dụng.
-3. Khởi động ứng dụng: Nhập **Master PIN** dự phòng để ứng dụng mở khóa và cấu hình lại Windows DPAPI trên máy tính mới.
+3. Khởi động ứng dụng: Chọn **Dùng mật khẩu** và nhập **Mật khẩu dự phòng** đã đăng ký để mở khóa kho trên máy tính mới (do Windows DPAPI gắn với tài khoản Windows ở máy cũ).
 

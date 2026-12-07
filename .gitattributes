@@ -8,6 +8,7 @@
 *.txt text eol=lf
 *.qss text eol=lf
 *.json text eol=lf
+*.svg text eol=lf
 
 # Windows specific
 *.bat text eol=crlf

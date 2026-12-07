@@ -18,11 +18,12 @@ from ui.icon_helper import get_app_icon, get_smooth_app_font
 
 
 def parse_args():
+    default_data_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vault_data")
     parser = argparse.ArgumentParser(description="Private Media Vault with Face Authentication")
     parser.add_argument(
         "--data-dir",
         type=str,
-        default="vault_data",
+        default=default_data_dir,
         help="Path to vault data store directory (default: vault_data)",
     )
     return parser.parse_args()
