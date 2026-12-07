@@ -102,5 +102,16 @@ def test_sqlcipher_encryption_and_repositories():
         reopened_mgr.connect(db_key_hex)
         reopened_media = MediaRepository(reopened_mgr).list_media()
         assert len(reopened_media) == 1
+
+        # 7. Verify atomic biometric profile replacement
+        reopened_bio = BiometricRepository(reopened_mgr)
+        old_emb = os.urandom(512)
+        new_emb = os.urandom(512)
+        reopened_bio.save_embedding("OldUser", old_emb, bio_key)
+        reopened_bio.replace_embedding("NewUser", new_emb, bio_key)
+        loaded = reopened_bio.load_all_embeddings(bio_key)
+        assert len(loaded) == 1
+        assert loaded[0]["label"] == "NewUser"
+        assert loaded[0]["embedding_bytes"] == new_emb
         reopened_mgr.close()
 

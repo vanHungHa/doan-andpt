@@ -1,6 +1,7 @@
 """
-Biometric Registration & Initial Setup Screen.
-Guides new users through setting up their Master PIN and capturing facial embeddings.
+Biometric Registration & Initial Setup Screens.
+Guides new users through setting up their fallback Password and capturing facial embeddings,
+and prompts existing vaults without a configured V3 Password to create one on startup.
 """
 from __future__ import annotations
 
@@ -18,19 +19,73 @@ from PySide6.QtWidgets import (
     QStackedWidget,
     QFrame,
     QMessageBox,
+    QInputDialog,
 )
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal, QSize
 from PySide6.QtGui import QImage, QPixmap
 
 from auth.face_engine import FaceEngine
-from crypto.key_manager import KeyManager
+from auth.anti_spoof import AntiSpoofEngine, AntiSpoofState
+from crypto.key_manager import KeyManager, KeyManagerError, validate_password_policy
+from crypto.secure_memory import zero_memory
 from database.db_manager import DBManager
 from database.repositories import BiometricRepository
+from ui.camera_worker import RegisterCameraWorker
+from ui.icon_helper import get_app_pixmap, get_ui_icon
+from ui.styles import get_theme_palette
+
+
+PASSWORD_POLICY_HINT = "Dài 8–15 ký tự, gồm chữ hoa, chữ thường, số và ký tự đặc biệt."
+
+
+def _refresh_toggle_btn_icon(line_edit: QLineEdit, btn: QPushButton, theme: str = "dark") -> None:
+    p = get_theme_palette(theme)
+    visible = line_edit.echoMode() == QLineEdit.Normal
+    btn.setIcon(get_ui_icon("eye-off" if visible else "eye", color=p["icon_muted"], size=18))
+    btn.setIconSize(QSize(18, 18))
+    btn.setText("")
+
+
+def _toggle_password_visibility(line_edit: QLineEdit, btn: QPushButton, visible: bool) -> None:
+    line_edit.setEchoMode(QLineEdit.Normal if visible else QLineEdit.Password)
+    theme = getattr(btn, "_theme", "dark")
+    _refresh_toggle_btn_icon(line_edit, btn, theme=theme)
+
+
+def _create_password_input_row(
+    placeholder: str,
+    tooltip: str,
+    theme: str = "dark",
+) -> tuple[QLineEdit, QPushButton, QHBoxLayout]:
+    """Builds a password QLineEdit paired with a modern vector show/hide toggle button."""
+    line_edit = QLineEdit()
+    line_edit.setEchoMode(QLineEdit.Password)
+    line_edit.setPlaceholderText(placeholder)
+    line_edit.setFixedHeight(42)
+
+    toggle_btn = QPushButton()
+    toggle_btn.setObjectName("iconToggleBtn")
+    toggle_btn.setFixedSize(42, 42)
+    toggle_btn.setToolTip(tooltip)
+    toggle_btn.setCursor(Qt.PointingHandCursor)
+    toggle_btn.setCheckable(True)
+    toggle_btn._theme = theme
+    toggle_btn._linked_edit = line_edit
+    _refresh_toggle_btn_icon(line_edit, toggle_btn, theme=theme)
+    toggle_btn.toggled.connect(
+        lambda v, le=line_edit, b=toggle_btn: _toggle_password_visibility(le, b, v)
+    )
+
+    row = QHBoxLayout()
+    row.setSpacing(6)
+    row.addWidget(line_edit)
+    row.addWidget(toggle_btn)
+    return line_edit, toggle_btn, row
 
 
 class RegisterScreen(QWidget):
     """
-    Two-step enrollment wizard: Master PIN -> Facial Biometric Capture.
+    Two-step enrollment wizard: Fallback Password -> Facial Biometric Capture.
     """
     registration_completed = Signal()
 
@@ -40,18 +95,21 @@ class RegisterScreen(QWidget):
         key_manager: KeyManager,
         db_manager: DBManager,
         parent: Optional[QWidget] = None,
+        anti_spoof_engine: Optional[AntiSpoofEngine] = None,
     ):
         super().__init__(parent)
         self.face_engine = face_engine
         self.key_manager = key_manager
         self.db_manager = db_manager
+        self.anti_spoof_engine = anti_spoof_engine
 
         self.cap: Optional[cv2.VideoCapture] = None
         self.camera_timer = QTimer(self)
-        self.camera_timer.timeout.connect(self._process_camera_frame)
+        self._camera_worker: Optional[RegisterCameraWorker] = None
+        self._retiring_workers: list = []
 
         self._candidate_face_embedding: Optional[np.ndarray] = None
-        self._temp_pin: str = ""
+        self._temp_password: str = ""
 
         self._init_ui()
 
@@ -62,63 +120,71 @@ class RegisterScreen(QWidget):
 
         card = QFrame()
         card.setObjectName("registerCard")
-        card.setFixedSize(600, 680)
+        card.setFixedSize(560, 640)
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(35, 30, 35, 30)
-        card_layout.setSpacing(14)
+        card_layout.setContentsMargins(32, 26, 32, 26)
+        card_layout.setSpacing(12)
+
+        logo_lbl = QLabel()
+        logo_pm = get_app_pixmap(38)
+        if not logo_pm.isNull():
+            logo_lbl.setPixmap(logo_pm)
+        logo_lbl.setAlignment(Qt.AlignCenter)
+        card_layout.addWidget(logo_lbl)
 
         # Header Title
-        title = QLabel("KHỞI TẠO KHO BẢO MẬT BAN ĐẦU")
+        title = QLabel("THIẾT LẬP BAN ĐẦU")
         title.setObjectName("headerTitle")
         title.setAlignment(Qt.AlignCenter)
         card_layout.addWidget(title)
 
-        self.step_label = QLabel("Bước 1 / 2: Thiết lập mã Master PIN dự phòng")
-        self.step_label.setStyleSheet("color: #38BDF8; font-weight: 600; font-size: 13px;")
+        self.step_label = QLabel("Bước 1 / 2: Tạo mật khẩu")
+        self.step_label.setObjectName("stepTitle")
         self.step_label.setAlignment(Qt.AlignCenter)
         card_layout.addWidget(self.step_label)
 
         self.stack = QStackedWidget()
 
-        # Step 1: PIN setup
-        pin_page = QWidget()
-        pin_layout = QVBoxLayout(pin_page)
-        pin_layout.setAlignment(Qt.AlignCenter)
-        pin_layout.setSpacing(16)
+        # Step 1: Fallback Password setup
+        pwd_page = QWidget()
+        pwd_layout = QVBoxLayout(pwd_page)
+        pwd_layout.setAlignment(Qt.AlignCenter)
+        pwd_layout.setSpacing(14)
 
-        pin_desc = QLabel(
-            "Mã PIN này được dùng để giải mã khẩn cấp khi camera bị hỏng hoặc "
-            "không nhận diện được khuôn mặt. Vui lòng ghi nhớ cẩn thận!"
+        pwd_desc = QLabel(PASSWORD_POLICY_HINT)
+        pwd_desc.setObjectName("mutedText")
+        pwd_desc.setWordWrap(True)
+        pwd_desc.setAlignment(Qt.AlignCenter)
+        pwd_layout.addWidget(pwd_desc)
+
+        self.password_input, self.password_toggle_btn, row1 = _create_password_input_row(
+            "Nhập mật khẩu...",
+            "Hiện / Ẩn mật khẩu",
         )
-        pin_desc.setWordWrap(True)
-        pin_desc.setStyleSheet("color: #94A3B8; font-size: 13px;")
-        pin_desc.setAlignment(Qt.AlignCenter)
-        pin_layout.addWidget(pin_desc)
+        pwd_layout.addLayout(row1)
 
-        self.pin_input = QLineEdit()
-        self.pin_input.setEchoMode(QLineEdit.Password)
-        self.pin_input.setPlaceholderText("Nhập mã Master PIN (tối thiểu 6 ký tự)...")
-        self.pin_input.setFixedHeight(42)
-        pin_layout.addWidget(self.pin_input)
+        self.password_confirm, self.password_confirm_toggle_btn, row2 = _create_password_input_row(
+            "Nhập lại mật khẩu...",
+            "Hiện / Ẩn mật khẩu xác nhận",
+        )
+        self.password_confirm.returnPressed.connect(self._validate_and_proceed_to_face)
+        pwd_layout.addLayout(row2)
 
-        self.pin_confirm = QLineEdit()
-        self.pin_confirm.setEchoMode(QLineEdit.Password)
-        self.pin_confirm.setPlaceholderText("Nhập lại mã Master PIN để xác nhận...")
-        self.pin_confirm.setFixedHeight(42)
-        pin_layout.addWidget(self.pin_confirm)
+        self.password_error = QLabel("")
+        self.password_error.setObjectName("errorText")
+        self.password_error.setWordWrap(True)
+        self.password_error.setAlignment(Qt.AlignCenter)
+        pwd_layout.addWidget(self.password_error)
 
-        self.pin_error = QLabel("")
-        self.pin_error.setStyleSheet("color: #EF4444; font-size: 12px;")
-        self.pin_error.setAlignment(Qt.AlignCenter)
-        pin_layout.addWidget(self.pin_error)
-
-        self.next_to_face_btn = QPushButton("Tiếp tục: Quét khuôn mặt ➔")
+        self.next_to_face_btn = QPushButton("Tiếp tục")
         self.next_to_face_btn.setObjectName("primaryBtn")
         self.next_to_face_btn.setFixedHeight(42)
+        self.next_to_face_btn.setIcon(get_ui_icon("arrow-right", color="#FFFFFF", size=18))
+        self.next_to_face_btn.setIconSize(QSize(18, 18))
         self.next_to_face_btn.clicked.connect(self._validate_and_proceed_to_face)
-        pin_layout.addWidget(self.next_to_face_btn)
+        pwd_layout.addWidget(self.next_to_face_btn)
 
-        self.stack.addWidget(pin_page)
+        self.stack.addWidget(pwd_page)
 
         # Step 2: Face capture
         face_page = QWidget()
@@ -128,26 +194,29 @@ class RegisterScreen(QWidget):
 
         self.video_label = QLabel()
         self.video_label.setObjectName("webcamView")
-        self.video_label.setFixedSize(520, 390)
+        self.video_label.setFixedSize(500, 375)
         self.video_label.setAlignment(Qt.AlignCenter)
         self.video_label.setText("Đang khởi động Camera...")
         face_layout.addWidget(self.video_label, alignment=Qt.AlignCenter)
 
-        self.capture_status = QLabel("Hãy nhìn thẳng vào camera trong điều kiện đủ ánh sáng")
-        self.capture_status.setStyleSheet("color: #38BDF8; font-size: 13px; font-weight: 500;")
+        self.capture_status = QLabel("Nhìn thẳng vào camera")
+        self.capture_status.setObjectName("accentText")
         self.capture_status.setAlignment(Qt.AlignCenter)
         face_layout.addWidget(self.capture_status)
 
         face_btn_row = QHBoxLayout()
-        self.capture_btn = QPushButton("📸 Chụp & Đăng ký khuôn mặt này")
+        self.capture_btn = QPushButton("Lưu & Hoàn tất")
         self.capture_btn.setObjectName("primaryBtn")
         self.capture_btn.setFixedHeight(40)
+        self.capture_btn.setIcon(get_ui_icon("check", color="#FFFFFF", size=18))
+        self.capture_btn.setIconSize(QSize(18, 18))
         self.capture_btn.setEnabled(False)
         self.capture_btn.clicked.connect(self._finalize_enrollment)
         face_btn_row.addWidget(self.capture_btn)
 
-        self.back_to_pin_btn = QPushButton("⬅ Quay lại")
+        self.back_to_pin_btn = QPushButton("Quay lại")
         self.back_to_pin_btn.setFixedHeight(40)
+        self.back_to_pin_btn.setIconSize(QSize(18, 18))
         self.back_to_pin_btn.clicked.connect(self._back_to_step1)
         face_btn_row.addWidget(self.back_to_pin_btn)
 
@@ -156,93 +225,105 @@ class RegisterScreen(QWidget):
 
         card_layout.addWidget(self.stack)
         main_layout.addWidget(card, alignment=Qt.AlignCenter)
+        self.refresh_theme_icons("dark")
+
+    def refresh_theme_icons(self, theme: str = "dark") -> None:
+        p = get_theme_palette(theme)
+        for btn in (self.password_toggle_btn, self.password_confirm_toggle_btn):
+            btn._theme = theme
+            _refresh_toggle_btn_icon(btn._linked_edit, btn, theme=theme)
+        self.back_to_pin_btn.setIcon(get_ui_icon("arrow-left", color=p["icon"], size=18))
 
     def _validate_and_proceed_to_face(self) -> None:
-        p1 = self.pin_input.text().strip()
-        p2 = self.pin_confirm.text().strip()
+        p1 = self.password_input.text()
+        p2 = self.password_confirm.text()
 
-        if len(p1) < 6:
-            self.pin_error.setText("Mã PIN phải có ít nhất 6 ký tự.")
+        valid, err_msg = validate_password_policy(p1)
+        if not valid:
+            self.password_error.setText(err_msg)
             return
         if p1 != p2:
-            self.pin_error.setText("Mã PIN xác nhận không khớp!")
+            self.password_error.setText("Mật khẩu xác nhận không khớp!")
             return
 
-        self._temp_pin = p1
-        self.pin_error.setText("")
-        self.step_label.setText("Bước 2 / 2: Quét & Đăng ký khuôn mặt chủ sở hữu")
+        self._temp_password = p1
+        self.password_error.setText("")
+        self.step_label.setText("Bước 2 / 2: Đăng ký khuôn mặt")
         self.stack.setCurrentIndex(1)
         self._start_camera()
 
     def _back_to_step1(self) -> None:
         self._stop_camera()
-        self.step_label.setText("Bước 1 / 2: Thiết lập mã Master PIN dự phòng")
+        self.step_label.setText("Bước 1 / 2: Tạo mật khẩu")
         self.stack.setCurrentIndex(0)
 
     def _start_camera(self) -> None:
-        if self.cap is None or not self.cap.isOpened():
-            self.cap = cv2.VideoCapture(0)
+        self._stop_camera()
+        self.video_label.setText("Đang kết nối Camera...")
+        self.capture_btn.setEnabled(False)
+        if self.anti_spoof_engine is not None:
+            self.anti_spoof_engine.reset()
 
-        if not self.cap.isOpened():
-            self.video_label.setText("⚠️ Không thể mở Webcam để đăng ký khuôn mặt.")
-            return
+        worker = RegisterCameraWorker(
+            self.face_engine,
+            anti_spoof_engine=self.anti_spoof_engine,
+            camera_index=0,
+            parent=None,
+        )
+        worker.frame_ready.connect(self._on_worker_frame)
+        worker.camera_error.connect(self._on_worker_error)
+        self._camera_worker = worker
+        worker.start()
 
-        self.camera_timer.start(33)
+    def _retire_worker(self, worker) -> None:
+        if worker in self._retiring_workers:
+            self._retiring_workers.remove(worker)
+        worker.deleteLater()
 
-    def _stop_camera(self) -> None:
+    def _stop_camera(self, wait_forever: bool = False) -> None:
         self.camera_timer.stop()
+        if self._camera_worker is not None:
+            worker = self._camera_worker
+            self._camera_worker = None
+            try:
+                worker.frame_ready.disconnect(self._on_worker_frame)
+                worker.camera_error.disconnect(self._on_worker_error)
+            except Exception:
+                pass
+            worker.stop(wait_forever=wait_forever)
+            if worker.isRunning():
+                self._retiring_workers.append(worker)
+                worker.finished.connect(lambda w=worker: self._retire_worker(w))
+            else:
+                worker.deleteLater()
+        if wait_forever:
+            for retiring in list(self._retiring_workers):
+                retiring.stop(wait_forever=True)
+                if not retiring.isRunning():
+                    self._retire_worker(retiring)
+
         if self.cap is not None and self.cap.isOpened():
             self.cap.release()
             self.cap = None
 
-    def _process_camera_frame(self) -> None:
-        if self.cap is None or not self.cap.isOpened():
-            return
+    def closeEvent(self, event) -> None:
+        self._stop_camera(wait_forever=True)
+        super().closeEvent(event)
 
-        ret, frame = self.cap.read()
-        if not ret or frame is None:
-            return
+    def _on_worker_error(self, message: str) -> None:
+        self._stop_camera()
+        self.video_label.setText(message)
 
-        frame = cv2.flip(frame, 1)
-        h, w = frame.shape[:2]
-
-        face = self.face_engine.extract_largest_face(frame)
-
-        annotated_frame = frame.copy()
-        is_good_face = False
-
-        if face is not None:
-            bx, by, bw, bh = int(face[0]), int(face[1]), int(face[2]), int(face[3])
-            score = float(face[14])
-
-            # Validation: face must be sufficiently large and high confidence
-            if bw >= 100 and bh >= 100 and score >= 0.88:
-                is_good_face = True
-                cv2.rectangle(annotated_frame, (bx, by), (bx + bw, by + bh), (0, 255, 0), 2)
-                # Store embedding
-                try:
-                    self._candidate_face_embedding = self.face_engine.extract_embedding(frame, face)
-                except Exception:
-                    is_good_face = False
-            else:
-                cv2.rectangle(annotated_frame, (bx, by), (bx + bw, by + bh), (0, 165, 255), 2)
-
-            for i in range(5):
-                lx, ly = int(face[4 + i * 2]), int(face[5 + i * 2])
-                cv2.circle(annotated_frame, (lx, ly), 3, (0, 255, 255), -1)
-
-        rgb_frame = cv2.cvtColor(annotated_frame, cv2.COLOR_BGR2RGB)
-        qimg = QImage(rgb_frame.data, w, h, 3 * w, QImage.Format_RGB888)
+    def _on_worker_frame(self, qimg: QImage, payload: dict) -> None:
         self.video_label.setPixmap(QPixmap.fromImage(qimg).scaled(
-            self.video_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+            self.video_label.size(), Qt.KeepAspectRatio, Qt.FastTransformation
         ))
 
-        if is_good_face:
-            self.capture_status.setText("✅ Vị trí khuôn mặt rất tốt! Nhấn nút bên dưới để hoàn tất.")
-            self.capture_btn.setEnabled(True)
-        else:
-            self.capture_status.setText("Hãy tiến lại gần camera và giữ khuôn mặt thẳng vào giữa khung hình")
-            self.capture_btn.setEnabled(False)
+        if payload.get("embedding") is not None:
+            self._candidate_face_embedding = payload["embedding"]
+
+        self.capture_status.setText(payload.get("status_msg", ""))
+        self.capture_btn.setEnabled(bool(payload.get("is_good_face", False)))
 
     def _finalize_enrollment(self) -> None:
         if self._candidate_face_embedding is None:
@@ -254,27 +335,155 @@ class RegisterScreen(QWidget):
         try:
             # 1. Initialize vault key store if not already initialized
             if not self.key_manager.is_initialized():
-                self.key_manager.initialize_vault(self._temp_pin)
+                self.key_manager.initialize_vault(self._temp_password)
             else:
                 self.key_manager.unlock_with_dpapi()
+            self._temp_password = ""
 
             # 2. Connect to database
             if not self.db_manager.is_connected:
                 self.db_manager.connect(self.key_manager.db_key_hex)
 
-            # 3. Encrypt and save biometric embedding
+            # 3. Encrypt and save biometric embedding, then wipe memory
             bio_repo = BiometricRepository(self.db_manager)
-            embedding_bytes = self._candidate_face_embedding.tobytes()
-            bio_repo.save_embedding("Chủ sở hữu", embedding_bytes, self.key_manager.bio_key)
+            raw_bytes = bytearray(self._candidate_face_embedding.tobytes())
+            self._candidate_face_embedding.fill(0.0)
+            self._candidate_face_embedding = None
+
+            bio_repo.save_embedding("Chủ sở hữu", bytes(raw_bytes), self.key_manager.bio_key)
+            zero_memory(raw_bytes)
 
             QMessageBox.information(
                 self,
-                "Thành công",
-                "Đăng ký khuôn mặt và khởi tạo kho dữ liệu thành công!\n"
-                "Khuôn mặt của bạn đã được mã hóa và lưu trữ an toàn."
+                "Hoàn tất",
+                "Thiết lập tài khoản thành công!"
             )
             self.registration_completed.emit()
 
         except Exception as e:
             QMessageBox.critical(self, "Lỗi đăng ký", f"Không thể lưu thông tin: {str(e)}")
+
+
+class SetupPasswordScreen(QWidget):
+    """
+    Mandatory startup screen shown when an existing vault has not yet configured
+    a policy-compliant V3 fallback password (e.g., legacy PIN-based vaults).
+    """
+    password_configured = Signal()
+
+    def __init__(
+        self,
+        key_manager: KeyManager,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.key_manager = key_manager
+        self._init_ui()
+
+    def _init_ui(self) -> None:
+        main_layout = QVBoxLayout(self)
+        main_layout.setAlignment(Qt.AlignCenter)
+        main_layout.setContentsMargins(40, 20, 40, 20)
+
+        card = QFrame()
+        card.setObjectName("registerCard")
+        card.setFixedSize(480, 420)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(32, 28, 32, 28)
+        card_layout.setSpacing(14)
+
+        icon = QLabel()
+        logo_pm = get_app_pixmap(42)
+        if not logo_pm.isNull():
+            icon.setPixmap(logo_pm)
+        else:
+            icon.setText("🔑")
+            icon.setStyleSheet("font-size: 36px;")
+        icon.setAlignment(Qt.AlignCenter)
+        card_layout.addWidget(icon)
+
+        title = QLabel("TẠO MẬT KHẨU MỚI")
+        title.setObjectName("headerTitle")
+        title.setAlignment(Qt.AlignCenter)
+        card_layout.addWidget(title)
+
+        desc = QLabel(PASSWORD_POLICY_HINT)
+        desc.setObjectName("mutedText")
+        desc.setWordWrap(True)
+        desc.setAlignment(Qt.AlignCenter)
+        card_layout.addWidget(desc)
+
+        self.password_input, self.password_toggle_btn, row1 = _create_password_input_row(
+            "Nhập mật khẩu mới...",
+            "Hiện / Ẩn mật khẩu",
+        )
+        card_layout.addLayout(row1)
+
+        self.password_confirm, self.password_confirm_toggle_btn, row2 = _create_password_input_row(
+            "Nhập lại mật khẩu mới...",
+            "Hiện / Ẩn mật khẩu xác nhận",
+        )
+        self.password_confirm.returnPressed.connect(self._handle_save_password)
+        card_layout.addLayout(row2)
+
+        self.error_label = QLabel("")
+        self.error_label.setObjectName("errorText")
+        self.error_label.setWordWrap(True)
+        self.error_label.setAlignment(Qt.AlignCenter)
+        card_layout.addWidget(self.error_label)
+
+        self.save_btn = QPushButton("Lưu mật khẩu")
+        self.save_btn.setObjectName("primaryBtn")
+        self.save_btn.setFixedHeight(42)
+        self.save_btn.setIcon(get_ui_icon("check", color="#FFFFFF", size=18))
+        self.save_btn.setIconSize(QSize(18, 18))
+        self.save_btn.clicked.connect(self._handle_save_password)
+        card_layout.addWidget(self.save_btn)
+
+        main_layout.addWidget(card, alignment=Qt.AlignCenter)
+        self.refresh_theme_icons("dark")
+
+    def refresh_theme_icons(self, theme: str = "dark") -> None:
+        for btn in (self.password_toggle_btn, self.password_confirm_toggle_btn):
+            btn._theme = theme
+            _refresh_toggle_btn_icon(btn._linked_edit, btn, theme=theme)
+
+    def reset_state(self) -> None:
+        self.password_input.clear()
+        self.password_confirm.clear()
+        self.error_label.setText("")
+
+    def _handle_save_password(self) -> None:
+        p1 = self.password_input.text()
+        p2 = self.password_confirm.text()
+
+        valid, err_msg = validate_password_policy(p1)
+        if not valid:
+            self.error_label.setText(err_msg)
+            return
+        if p1 != p2:
+            self.error_label.setText("Mật khẩu xác nhận không khớp!")
+            return
+
+        try:
+            self.key_manager.set_fallback_password(p1)
+        except KeyManagerError:
+            legacy_secret, ok = QInputDialog.getText(
+                self,
+                "Xác minh",
+                "Nhập mật khẩu hoặc mã PIN cũ để xác nhận:",
+                QLineEdit.Password,
+            )
+            if not ok or not legacy_secret:
+                self.error_label.setText("Cần nhập mật khẩu hoặc mã PIN cũ.")
+                return
+            try:
+                self.key_manager.set_fallback_password(p1, current_secret=legacy_secret)
+            except KeyManagerError as e:
+                self.error_label.setText(str(e))
+                return
+
+        self.reset_state()
+        self.password_configured.emit()
+
 

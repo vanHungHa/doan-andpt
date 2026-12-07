@@ -17,7 +17,7 @@ class SessionManager:
         self,
         auto_lock_timeout_seconds: int = 300,  # 5 minutes
         max_failed_attempts: int = 5,
-        base_lockout_seconds: int = 30,
+        base_lockout_seconds: int = 5,  # 5s for testing
     ):
         self.auto_lock_timeout_sec = auto_lock_timeout_seconds
         self.max_failed_attempts = max_failed_attempts

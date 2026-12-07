@@ -6,7 +6,7 @@ from __future__ import annotations
 import os
 import hashlib
 import json
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 from dataclasses import dataclass
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -42,20 +42,44 @@ class BiometricRepository:
     def __init__(self, db_manager: DBManager):
         self.db = db_manager
 
+    def _encrypt_embedding_blob(self, embedding_bytes: bytes, bio_key: bytes) -> Tuple[bytes, str]:
+        """Encrypts raw embedding with AES-256-GCM and computes integrity checksum."""
+        iv = os.urandom(12)
+        aesgcm = AESGCM(bio_key)
+        ciphertext = aesgcm.encrypt(iv, embedding_bytes, b"BIOMETRIC_PROFILE_V1")
+        encrypted_blob = iv + ciphertext
+        checksum = hashlib.sha256(embedding_bytes).hexdigest()
+        return encrypted_blob, checksum
+
     def save_embedding(self, user_label: str, embedding_bytes: bytes, bio_key: bytes) -> int:
         """
         Encrypts the 128-d raw embedding with AES-256-GCM using bio_key
         and persists to the database.
         """
-        iv = os.urandom(12)
-        aesgcm = AESGCM(bio_key)
-        ciphertext = aesgcm.encrypt(iv, embedding_bytes, b"BIOMETRIC_PROFILE_V1")
-        encrypted_blob = iv + ciphertext
-
-        checksum = hashlib.sha256(embedding_bytes).hexdigest()
+        encrypted_blob, checksum = self._encrypt_embedding_blob(embedding_bytes, bio_key)
 
         conn = self.db.get_connection()
         cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO biometric_profiles (user_label, encrypted_embedding, embedding_checksum)
+            VALUES (?, ?, ?)
+            """,
+            (user_label, encrypted_blob, checksum),
+        )
+        conn.commit()
+        return cursor.lastrowid
+
+    def replace_embedding(self, user_label: str, embedding_bytes: bytes, bio_key: bytes) -> int:
+        """
+        Atomically replaces all enrolled biometric profiles with a new AES-256-GCM
+        encrypted embedding in a single SQLCipher transaction.
+        """
+        encrypted_blob, checksum = self._encrypt_embedding_blob(embedding_bytes, bio_key)
+
+        conn = self.db.get_connection()
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM biometric_profiles")
         cursor.execute(
             """
             INSERT INTO biometric_profiles (user_label, encrypted_embedding, embedding_checksum)
@@ -98,6 +122,26 @@ class BiometricRepository:
                 continue  # Decryption failure
 
         return profiles
+
+    def get_enrolled_encrypted_profiles(self) -> List[Dict[str, Any]]:
+        """
+        Loads enrolled profiles while KEEPING embeddings in their encrypted form
+        (encrypted_embedding BLOB). Decryption is deferred strictly to the
+        protected in-memory matching domain.
+        """
+        conn = self.db.get_connection()
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, user_label, encrypted_embedding, embedding_checksum FROM biometric_profiles")
+        rows = cursor.fetchall()
+        return [
+            {
+                "id": r[0],
+                "label": r[1],
+                "encrypted_embedding": r[2],
+                "embedding_checksum": r[3],
+            }
+            for r in rows
+        ]
 
     def has_enrolled_profiles(self) -> bool:
         conn = self.db.get_connection()
