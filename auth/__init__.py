@@ -19,6 +19,8 @@ from auth.liveness import (
     ChallengeType,
     ChallengeState,
     LivenessChallengeEngine,
+    StraightGazeChecker,
+    StraightGazeResult,
     CHALLENGE_DESCRIPTIONS,
     HeadPoseMetrics,
 )
@@ -39,6 +41,8 @@ __all__ = [
     "ChallengeType",
     "ChallengeState",
     "LivenessChallengeEngine",
+    "StraightGazeChecker",
+    "StraightGazeResult",
     "CHALLENGE_DESCRIPTIONS",
     "HeadPoseMetrics",
     "SessionManager",

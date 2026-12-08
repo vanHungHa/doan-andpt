@@ -485,3 +485,117 @@ def test_face_distance_estimator_min_25cm_no_max():
     assert res_far.is_valid is True
     assert res_far.status == DistanceStatus.VALID
     assert res_far.distance_cm > 55.0
+
+
+def test_straight_gaze_checker_and_calibration_gate():
+    """Verifies StraightGazeChecker rejects turned/tilted/rolled poses and requires straight frames."""
+    from auth.liveness import StraightGazeChecker
+
+    checker = StraightGazeChecker(required_frames=3, ema_alpha=1.0)
+
+    # 1. Turned sideways -> rejected
+    face_side = BASE_FACE.copy()
+    face_side[8] = 160.0  # yaw_ratio = 10/60 = 0.167 > 0.085
+    r_side = checker.evaluate(face_side)
+    assert r_side.is_straight is False
+    assert r_side.is_confirmed is False
+    assert "quay mặt" in r_side.message
+
+    # 2. Tilted up -> rejected
+    face_up = BASE_FACE.copy()
+    face_up[9] = 146.0  # pitch_ratio drops well below 0.34
+    r_up = checker.evaluate(face_up)
+    assert r_up.is_straight is False
+    assert r_up.is_confirmed is False
+
+    # 3. Head tilted sideways (roll > 12 deg) -> rejected
+    face_roll = BASE_FACE.copy()
+    face_roll[5] = 115.0
+    face_roll[7] = 145.0  # dy=30, dx=60 -> ~26.5 deg
+    r_roll = checker.evaluate(face_roll)
+    assert r_roll.is_straight is False
+    assert "nghiêng" in r_roll.message
+
+    # 4. Straight gaze requires 3 consecutive frames
+    r1 = checker.evaluate(BASE_FACE)
+    r2 = checker.evaluate(BASE_FACE)
+    assert r1.is_straight is True and r1.is_confirmed is False
+    assert r2.is_straight is True and r2.is_confirmed is False
+
+    r3 = checker.evaluate(BASE_FACE)
+    assert r3.is_straight is True and r3.is_confirmed is True
+
+    # Turning away resets confirmation
+    r_away = checker.evaluate(face_side)
+    assert r_away.is_confirmed is False
+    assert r_away.consecutive_frames == 0
+
+    # 5. LivenessChallengeEngine refuses to calibrate while not looking straight
+    eng = LivenessChallengeEngine(challenge_timeout_sec=5.0)
+    eng.challenges_queue = []
+    eng.current_challenge = ChallengeType.TURN_LEFT
+    eng.state = ChallengeState.INITIALIZING
+    eng.start_time = time.time()
+
+    for _ in range(5):
+        state, _, _ = eng.process_frame(face_side)
+        assert state == ChallengeState.INITIALIZING
+        assert eng.calibration_count == 0
+
+    calibrate_engine(eng, BASE_FACE)
+    assert eng.state == ChallengeState.AWAITING_ACTION
+
+
+def test_liveness_comfortable_pitch_and_rejects_flat_vertical_shift():
+    """
+    Verifies comfortable ~10-12 deg head tilts up/down with realistic foreshortening succeed,
+    while pure 2D vertical translation (e.g. sliding a flat photo up/down) does NOT trigger.
+    """
+    # 1. Comfortable Tilt Down with foreshortened face_height (mouth moves up slightly + nose moves down 2.2px)
+    eng_down = LivenessChallengeEngine(challenge_timeout_sec=7.0)
+    eng_down.challenges_queue = []
+    eng_down.current_challenge = ChallengeType.TILT_DOWN
+    eng_down.state = ChallengeState.INITIALIZING
+    eng_down.start_time = time.time()
+    calibrate_engine(eng_down, BASE_FACE)
+
+    # Pure 2D vertical shift of BASE_FACE down by 25px -> MUST NOT trigger TILT_DOWN!
+    face_shifted_2d = BASE_FACE.copy()
+    face_shifted_2d[1] += 25.0
+    face_shifted_2d[5] += 25.0
+    face_shifted_2d[7] += 25.0
+    face_shifted_2d[9] += 25.0
+    face_shifted_2d[11] += 25.0
+    face_shifted_2d[13] += 25.0
+    for _ in range(5):
+        st, _, _ = eng_down.process_frame(face_shifted_2d)
+        assert st == ChallengeState.AWAITING_ACTION
+
+    # Natural gentle nod down: face_height foreshortens from 60 -> 56px, nose shifts down 1.5px (161.5)
+    face_natural_down = BASE_FACE.copy()
+    face_natural_down[9] = 161.5
+    face_natural_down[11] = 186.0
+    face_natural_down[13] = 186.0
+    for _ in range(eng_down.REQUIRED_HOLD_FRAMES + 4):
+        st, _, _ = eng_down.process_frame(face_natural_down)
+        if st == ChallengeState.PASSED:
+            break
+    assert st == ChallengeState.PASSED
+
+    # 2. Natural gentle tilt up: face_height foreshortens from 60 -> 57px, nose shifts up 3.5px (156.5)
+    eng_up = LivenessChallengeEngine(challenge_timeout_sec=7.0)
+    eng_up.challenges_queue = []
+    eng_up.current_challenge = ChallengeType.TILT_UP
+    eng_up.state = ChallengeState.INITIALIZING
+    eng_up.start_time = time.time()
+    calibrate_engine(eng_up, BASE_FACE)
+
+    face_natural_up = BASE_FACE.copy()
+    face_natural_up[9] = 156.5
+    face_natural_up[11] = 187.0
+    face_natural_up[13] = 187.0
+    for _ in range(eng_up.REQUIRED_HOLD_FRAMES + 4):
+        st, _, _ = eng_up.process_frame(face_natural_up)
+        if st == ChallengeState.PASSED:
+            break
+    assert st == ChallengeState.PASSED

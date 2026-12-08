@@ -74,7 +74,7 @@ class AuthScreen(QWidget):
         self._theme: str = "dark"
         self._banner_state: str = "info"
 
-        self.liveness_engine = LivenessChallengeEngine(challenge_timeout_sec=5.0)
+        self.liveness_engine = LivenessChallengeEngine(challenge_timeout_sec=7.0)
         self.cap: Optional[cv2.VideoCapture] = None
         self.camera_timer = QTimer(self)
         self._camera_worker: Optional[AuthCameraWorker] = None
@@ -379,6 +379,27 @@ class AuthScreen(QWidget):
         dist_res = payload.get("distance")
         dist_info = f"Khoảng cách: {dist_res.distance_cm:.0f} cm" if dist_res else ""
 
+        if status == "not_straight":
+            gaze_res = payload.get("gaze")
+            msg = payload.get("message", "Vui lòng nhìn thẳng vào camera")
+            self.progress_bar.setValue(gaze_res.progress_pct if gaze_res else 0)
+            self._set_banner(msg, "warn")
+            self.status_label.setText(dist_info)
+            return
+
+        if status == "straight_confirmed":
+            self.progress_bar.setValue(payload.get("progress_pct", 100))
+            self._set_banner("Đã nhìn thẳng vào camera", "success")
+            msg = payload.get("message", "Đang chuẩn bị kiểm tra...")
+            self.status_label.setText(f"{msg} | {dist_info}" if dist_info else msg)
+            return
+
+        if status == "stage_transition":
+            self.progress_bar.setValue(payload.get("progress_pct", 100))
+            self._set_banner(payload.get("message", "Chuẩn bị thực hiện hành động..."), "success")
+            self.status_label.setText(dist_info)
+            return
+
         if status == "anti_spoof_progress":
             as_res = payload.get("anti_spoof")
             if as_res:
@@ -417,16 +438,25 @@ class AuthScreen(QWidget):
         if status == "liveness_passed":
             self.auth_phase = AuthPhase.VERIFYING
             self.progress_bar.setValue(100)
-            self._set_banner("Đang mở khóa...", "success")
-            self.status_label.setText("Đang mở khóa...")
-            QApplication.processEvents()
-            self._verify_biometrics(payload["frame"], payload["face"])
+            self._set_banner("Hoàn thành! Đang mở khóa...", "success")
+            self.status_label.setText("Đang xác nhận khuôn mặt...")
+            token = self._restart_token
+            frame_copy = payload["frame"]
+            face_copy = payload["face"]
+            QTimer.singleShot(
+                450,
+                lambda tok=token, fr=frame_copy, fc=face_copy: self._delayed_verify(tok, fr, fc),
+            )
             return
 
         if status in ("timed_out", "failed"):
             self.progress_bar.setValue(0)
             self._handle_auth_failure(payload.get("message", "Xác thực thất bại."))
             return
+
+    def _delayed_verify(self, token: int, frame: np.ndarray, face: np.ndarray) -> None:
+        if token == self._restart_token and self.auth_phase == AuthPhase.VERIFYING:
+            self._verify_biometrics(frame, face)
 
     def _verify_biometrics(self, frame: np.ndarray, face: np.ndarray) -> None:
         """
