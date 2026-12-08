@@ -522,6 +522,286 @@ def test_settings_dialog_theme_switching_and_persistence(qapp, monkeypatch):
         win2.close()
 
 
+def test_camera_workers_require_straight_gaze_before_antispoof_and_enroll(qapp, monkeypatch):
+    """
+    Verifies both AuthCameraWorker and RegisterCameraWorker block anti-spoofing and
+    embedding extraction until the user is confirmed looking straight at the camera.
+    """
+    import numpy as np
+    from ui.camera_worker import AuthCameraWorker, RegisterCameraWorker
+    from auth.liveness import LivenessChallengeEngine, StraightGazeChecker
+    from auth.distance import FaceDistanceEstimator
+
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    # Valid distance (>= 25cm) and large face box (bw=140, bh=140)
+    # eye_dist = 80 -> at 640px width (f=520), D = 6.3 * 520 / 80 = 40.95 cm
+    straight_face = np.array([
+        250.0, 150.0, 140.0, 140.0,
+        280.0, 200.0,  # left eye
+        360.0, 200.0,  # right eye (eye_dist = 80)
+        320.0, 240.0,  # nose centered (yaw=0, pitch=0.5)
+        295.0, 280.0,
+        345.0, 280.0,
+        0.98,
+    ], dtype=np.float32)
+
+    turned_face = straight_face.copy()
+    turned_face[8] = 342.0  # strong yaw shift -> not looking straight
+
+    # Fake engines to observe exactly whether anti-spoof / extract_embedding are invoked
+    class DummyAntiSpoof:
+        def __init__(self):
+            self.calls = 0
+
+        def reset(self):
+            pass
+
+        def process_frame(self, frm, fc):
+            self.calls += 1
+            return AntiSpoofResult(
+                state=AntiSpoofState.REAL,
+                real_score=0.95,
+                print_score=0.03,
+                replay_score=0.02,
+                raw_class=1,
+                confidence=0.95,
+                consecutive_real_frames=4,
+                consecutive_fake_frames=0,
+                progress_pct=100,
+                message="OK",
+            )
+
+    class DummyFaceEngine:
+        def __init__(self, active_face):
+            self.active_face = active_face
+            self.extract_calls = 0
+
+        def detect_faces_and_largest(self, frm):
+            return np.array([self.active_face]), 1, self.active_face
+
+        def extract_embedding(self, frm, fc):
+            self.extract_calls += 1
+            return np.ones((1, 128), dtype=np.float32)
+
+    # 1. AuthCameraWorker gate
+    fe_auth = DummyFaceEngine(turned_face)
+    as_auth = DummyAntiSpoof()
+    auth_worker = AuthCameraWorker(
+        fe_auth,
+        as_auth,
+        LivenessChallengeEngine(),
+        distance_estimator=FaceDistanceEstimator(ema_alpha=1.0),
+        straight_checker=StraightGazeChecker(required_frames=2, ema_alpha=1.0),
+        straight_settle_delay_sec=0.0,
+        stage_transition_delay_sec=0.0,
+    )
+
+    _, payload, phase, _, _ = auth_worker._process_auth_frame(frame, "ANTI_SPOOFING", 0)
+    assert payload["status"] == "not_straight"
+    assert as_auth.calls == 0
+    assert phase == "ANTI_SPOOFING"
+
+    # Switch to straight face: 1st frame holds, 2nd frame confirms & runs anti-spoof -> passes
+    fe_auth.active_face = straight_face
+    _, payload1, _, _, _ = auth_worker._process_auth_frame(frame, "ANTI_SPOOFING", 0)
+    assert payload1["status"] == "not_straight"
+    assert as_auth.calls == 0
+
+    _, payload2, phase2, _, _ = auth_worker._process_auth_frame(frame, "ANTI_SPOOFING", 0)
+    assert as_auth.calls == 1
+    assert payload2["status"] == "anti_spoof_passed"
+    assert phase2 == "ACTIVE_LIVENESS"
+
+    # 2. RegisterCameraWorker gate (used by RegisterScreen and ReEnrollFaceDialog)
+    fe_reg = DummyFaceEngine(turned_face)
+    as_reg = DummyAntiSpoof()
+    reg_worker = RegisterCameraWorker(
+        fe_reg,
+        anti_spoof_engine=as_reg,
+        distance_estimator=FaceDistanceEstimator(ema_alpha=1.0),
+        straight_checker=StraightGazeChecker(required_frames=2, ema_alpha=1.0),
+        straight_settle_delay_sec=0.0,
+        ready_delay_sec=0.0,
+    )
+
+    _, reg_p0, fc, emb = reg_worker._process_register_frame(frame, 0, None)
+    assert reg_p0["is_good_face"] is False
+    assert reg_p0["embedding"] is None
+    assert as_reg.calls == 0
+    assert fe_reg.extract_calls == 0
+
+    # Switch to straight face: 1st frame confirms alignment in progress, 2nd unlocks anti-spoof + extract
+    fe_reg.active_face = straight_face
+    _, reg_p1, fc, emb = reg_worker._process_register_frame(frame, fc, emb)
+    assert reg_p1["is_good_face"] is False
+    assert as_reg.calls == 0
+
+    _, reg_p2, fc, emb = reg_worker._process_register_frame(frame, fc, emb)
+    assert as_reg.calls == 1
+    assert fe_reg.extract_calls == 1
+    assert reg_p2["is_good_face"] is True
+    assert reg_p2["embedding"] is not None
+
+
+def test_camera_workers_stage_transition_delays_and_auth_screen_verify_cancel(qapp, monkeypatch):
+    """
+    Verifies non-blocking transition delays between stages in both workers and
+    that AuthScreen's delayed biometric verification cancels cleanly on stop_camera().
+    """
+    import time
+    import numpy as np
+    from ui.camera_worker import AuthCameraWorker, RegisterCameraWorker, bgr_to_qimage
+    from auth.liveness import LivenessChallengeEngine, StraightGazeChecker
+    from auth.distance import FaceDistanceEstimator
+
+    frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    straight_face = np.array([
+        250.0, 150.0, 140.0, 140.0,
+        280.0, 200.0,
+        360.0, 200.0,
+        320.0, 240.0,
+        295.0, 280.0,
+        345.0, 280.0,
+        0.98,
+    ], dtype=np.float32)
+
+    class DummyAntiSpoof:
+        def __init__(self):
+            self.calls = 0
+
+        def reset(self):
+            pass
+
+        def process_frame(self, frm, fc):
+            self.calls += 1
+            return AntiSpoofResult(
+                state=AntiSpoofState.REAL,
+                real_score=0.95,
+                print_score=0.03,
+                replay_score=0.02,
+                raw_class=1,
+                confidence=0.95,
+                consecutive_real_frames=4,
+                consecutive_fake_frames=0,
+                progress_pct=100,
+                message="OK",
+            )
+
+    class DummyFaceEngine:
+        def __init__(self):
+            self.extract_calls = 0
+
+        def detect_faces_and_largest(self, frm):
+            return np.array([straight_face]), 1, straight_face
+
+        def extract_embedding(self, frm, fc):
+            self.extract_calls += 1
+            return np.ones((1, 128), dtype=np.float32)
+
+    # 1. AuthCameraWorker non-blocking delays
+    as_auth = DummyAntiSpoof()
+    auth_worker = AuthCameraWorker(
+        DummyFaceEngine(),
+        as_auth,
+        LivenessChallengeEngine(),
+        distance_estimator=FaceDistanceEstimator(ema_alpha=1.0),
+        straight_checker=StraightGazeChecker(required_frames=2, ema_alpha=1.0),
+        straight_settle_delay_sec=0.08,
+        stage_transition_delay_sec=0.08,
+    )
+
+    _, p1, _, _, _ = auth_worker._process_auth_frame(frame, "ANTI_SPOOFING", 0)
+    assert p1["status"] == "not_straight"
+
+    # Confirmed straight -> holds in straight_confirmed before running anti-spoof
+    _, p2, phase2, _, _ = auth_worker._process_auth_frame(frame, "ANTI_SPOOFING", 0)
+    assert p2["status"] == "straight_confirmed"
+    assert as_auth.calls == 0
+    assert phase2 == "ANTI_SPOOFING"
+
+    time.sleep(0.10)
+    _, p3, phase3, _, _ = auth_worker._process_auth_frame(frame, "ANTI_SPOOFING", 0)
+    assert as_auth.calls == 1
+    assert p3["status"] == "stage_transition"
+    assert phase3 == "ANTI_SPOOFING"
+
+    time.sleep(0.10)
+    _, p4, phase4, _, _ = auth_worker._process_auth_frame(frame, "ANTI_SPOOFING", 0)
+    assert p4["status"] == "anti_spoof_passed"
+    assert phase4 == "ACTIVE_LIVENESS"
+
+    # 2. RegisterCameraWorker non-blocking delays
+    fe_reg = DummyFaceEngine()
+    as_reg = DummyAntiSpoof()
+    reg_worker = RegisterCameraWorker(
+        fe_reg,
+        anti_spoof_engine=as_reg,
+        distance_estimator=FaceDistanceEstimator(ema_alpha=1.0),
+        straight_checker=StraightGazeChecker(required_frames=2, ema_alpha=1.0),
+        straight_settle_delay_sec=0.08,
+        ready_delay_sec=0.08,
+    )
+
+    _, rp1, fc, emb = reg_worker._process_register_frame(frame, 0, None)
+    assert rp1["is_good_face"] is False
+
+    _, rp2, fc, emb = reg_worker._process_register_frame(frame, fc, emb)
+    assert rp2["is_good_face"] is False
+    assert "chuẩn bị kiểm tra" in rp2["status_msg"]
+    assert as_reg.calls == 0
+
+    time.sleep(0.10)
+    _, rp3, fc, emb = reg_worker._process_register_frame(frame, fc, emb)
+    assert as_reg.calls == 1
+    assert rp3["is_good_face"] is False
+    assert "lấy mẫu khuôn mặt" in rp3["status_msg"]
+    assert fe_reg.extract_calls == 0
+
+    time.sleep(0.10)
+    _, rp4, fc, emb = reg_worker._process_register_frame(frame, fc, emb)
+    assert rp4["is_good_face"] is True
+    assert fe_reg.extract_calls == 1
+    assert rp4["embedding"] is not None
+
+    # 3. AuthScreen delayed verification and cancellation on stop_camera()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        km = KeyManager(os.path.join(tmpdir, "vault.keys"))
+        km.initialize_vault("VerifyDelay123!")
+        km.lock()
+
+        dbm = DBManager(os.path.join(tmpdir, "vault.db"))
+        bio_repo = BiometricRepository(dbm)
+        sm = SessionManager(max_failed_attempts=3, base_lockout_seconds=5)
+        fe = FaceEngine()
+
+        screen = AuthScreen(fe, km, sm, bio_repo)
+        verify_calls = []
+        monkeypatch.setattr(screen, "_verify_biometrics", lambda frm, fc: verify_calls.append((frm, fc)))
+
+        qimg = bgr_to_qimage(frame)
+        screen.auth_phase = AuthPhase.ACTIVE_LIVENESS
+        screen._on_worker_frame(qimg, {
+            "status": "liveness_passed",
+            "frame": frame,
+            "face": straight_face,
+        })
+        assert screen.auth_phase == AuthPhase.VERIFYING
+        assert len(verify_calls) == 0
+
+        # Cancel before 450ms timer fires
+        stale_token = screen._restart_token
+        screen.stop_camera(wait_forever=True)
+        screen._delayed_verify(stale_token, frame, straight_face)
+        assert len(verify_calls) == 0
+
+        # Matching token + VERIFYING phase triggers verification
+        screen.auth_phase = AuthPhase.VERIFYING
+        screen._delayed_verify(screen._restart_token, frame, straight_face)
+        assert len(verify_calls) == 1
+        screen.stop_camera(wait_forever=True)
+
+
+
 
 
 

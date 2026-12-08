@@ -163,6 +163,11 @@ class ReEnrollFaceDialog(QDialog):
                 worker.finished.connect(lambda w=worker: self._retire_worker(w))
             else:
                 worker.deleteLater()
+        if wait_forever:
+            for retiring in list(self._retiring_workers):
+                retiring.stop(wait_forever=True)
+                if not retiring.isRunning():
+                    self._retire_worker(retiring)
 
     def _wipe_candidate(self) -> None:
         if self._candidate_face_embedding is not None:

@@ -53,6 +53,120 @@ class HeadPoseMetrics:
     eye_dist: float
     face_height: float
     eye_open_ratio: float
+    pitch_face: float = 0.0
+    pitch_eye: float = 0.0
+
+
+@dataclass
+class StraightGazeResult:
+    """Result of straight-on frontal face & camera gaze alignment check."""
+    is_straight: bool
+    is_confirmed: bool
+    consecutive_frames: int
+    progress_pct: int
+    yaw_ratio: float
+    pitch_ratio: float
+    roll_deg: float
+    message: str
+
+
+class StraightGazeChecker:
+    """
+    Determines whether a detected face is upright and looking straight at the camera
+    using roll-decoupled 5-landmark geometry and EMA temporal smoothing.
+    Must be confirmed before running anti-spoofing, active liveness, or enrollment capture.
+    """
+    MAX_YAW_ABS = 0.085
+    MAX_ROLL_DEG = 12.0
+    MIN_PITCH_RATIO = 0.34
+    MAX_PITCH_RATIO = 0.74
+    REQUIRED_FRAMES = 3
+    EMA_ALPHA = 0.55
+
+    def __init__(
+        self,
+        required_frames: int = REQUIRED_FRAMES,
+        ema_alpha: float = EMA_ALPHA,
+    ):
+        self.required_frames = max(1, required_frames)
+        self.ema_alpha = ema_alpha
+        self.consecutive_frames: int = 0
+        self._smoothed_yaw: Optional[float] = None
+        self._smoothed_pitch: Optional[float] = None
+        self._smoothed_roll: Optional[float] = None
+
+    def reset(self) -> None:
+        self.consecutive_frames = 0
+        self._smoothed_yaw = None
+        self._smoothed_pitch = None
+        self._smoothed_roll = None
+
+    def evaluate(self, face: Optional[np.ndarray]) -> StraightGazeResult:
+        if face is None:
+            self.reset()
+            return StraightGazeResult(
+                is_straight=False,
+                is_confirmed=False,
+                consecutive_frames=0,
+                progress_pct=0,
+                yaw_ratio=0.0,
+                pitch_ratio=0.0,
+                roll_deg=0.0,
+                message="Đưa khuôn mặt vào khung hình",
+            )
+
+        metrics = LivenessChallengeEngine.compute_pose_metrics(face)
+        if self._smoothed_yaw is None:
+            self._smoothed_yaw = metrics.yaw_ratio
+            self._smoothed_pitch = metrics.pitch_ratio
+            self._smoothed_roll = metrics.roll_deg
+        else:
+            a = self.ema_alpha
+            self._smoothed_yaw = a * metrics.yaw_ratio + (1.0 - a) * self._smoothed_yaw
+            self._smoothed_pitch = a * metrics.pitch_ratio + (1.0 - a) * self._smoothed_pitch
+            self._smoothed_roll = a * metrics.roll_deg + (1.0 - a) * self._smoothed_roll
+
+        yaw = self._smoothed_yaw
+        pitch = self._smoothed_pitch
+        roll = self._smoothed_roll
+
+        if abs(roll) > self.MAX_ROLL_DEG:
+            self.consecutive_frames = 0
+            msg = "Giữ đầu thẳng, không nghiêng sang bên"
+            is_straight = False
+        elif abs(yaw) > self.MAX_YAW_ABS:
+            self.consecutive_frames = 0
+            msg = "Nhìn thẳng vào camera (không quay mặt sang bên)"
+            is_straight = False
+        elif pitch < self.MIN_PITCH_RATIO:
+            self.consecutive_frames = 0
+            msg = "Nhìn thẳng vào camera (hơi cúi nhẹ đầu xuống)"
+            is_straight = False
+        elif pitch > self.MAX_PITCH_RATIO:
+            self.consecutive_frames = 0
+            msg = "Nhìn thẳng vào camera (hơi ngẩng nhẹ đầu lên)"
+            is_straight = False
+        else:
+            is_straight = True
+            self.consecutive_frames += 1
+            msg = (
+                "Đã nhìn thẳng vào camera"
+                if self.consecutive_frames >= self.required_frames
+                else "Giữ nguyên tư thế nhìn thẳng..."
+            )
+
+        is_confirmed = self.consecutive_frames >= self.required_frames
+        progress_pct = min(100, int((self.consecutive_frames / self.required_frames) * 100))
+        return StraightGazeResult(
+            is_straight=is_straight,
+            is_confirmed=is_confirmed,
+            consecutive_frames=self.consecutive_frames,
+            progress_pct=progress_pct,
+            yaw_ratio=float(yaw),
+            pitch_ratio=float(pitch),
+            roll_deg=float(roll),
+            message=msg,
+        )
 
 
 class LivenessChallengeEngine:
@@ -63,8 +177,8 @@ class LivenessChallengeEngine:
     """
     # Detection thresholds (relative to neutral baseline)
     YAW_TURN_THRESHOLD = 0.12        # Natural Left/Right turn (~12-15 deg)
-    PITCH_TILT_UP_THRESHOLD = -0.065 # Natural Tilt Up (~10-15 deg)
-    PITCH_TILT_DOWN_THRESHOLD = 0.065 # Natural Tilt Down (~10-15 deg)
+    PITCH_TILT_UP_THRESHOLD = -0.045 # Natural Tilt Up (~8-12 deg)
+    PITCH_TILT_DOWN_THRESHOLD = 0.040 # Natural Tilt Down (~8-12 deg)
     STRAIGHT_TOLERANCE_YAW = 0.07    # Neutral tolerance
     STRAIGHT_TOLERANCE_PITCH = 0.06
     REQUIRED_HOLD_FRAMES = 3         # Consecutive frames required to confirm pose (~100ms)
@@ -83,6 +197,8 @@ class LivenessChallengeEngine:
         # Calibration baselines
         self.baseline_yaw: float = 0.0
         self.baseline_pitch: float = 0.0
+        self.baseline_pitch_face: float = 0.0
+        self.baseline_pitch_eye: float = 0.0
         self.baseline_eye_dist: float = 0.0
         self.baseline_face_height: float = 0.0
         self.baseline_eye_open: float = 0.0
@@ -100,6 +216,8 @@ class LivenessChallengeEngine:
         # Temporal smoothing state (EMA)
         self._smoothed_yaw: Optional[float] = None
         self._smoothed_pitch: Optional[float] = None
+        self._smoothed_pitch_face: Optional[float] = None
+        self._smoothed_pitch_eye: Optional[float] = None
         self._smoothed_roll: Optional[float] = None
 
         # Action validation state
@@ -128,6 +246,8 @@ class LivenessChallengeEngine:
         self._calibration_samples = []
         self.baseline_yaw = 0.0
         self.baseline_pitch = 0.0
+        self.baseline_pitch_face = 0.0
+        self.baseline_pitch_eye = 0.0
         self.baseline_eye_dist = 0.0
         self.baseline_face_height = 0.0
         self.baseline_eye_open = 0.0
@@ -139,6 +259,8 @@ class LivenessChallengeEngine:
         self._blink_min_ncc = 1.0
         self._smoothed_yaw = None
         self._smoothed_pitch = None
+        self._smoothed_pitch_face = None
+        self._smoothed_pitch_eye = None
         self._smoothed_roll = None
 
     def _next_challenge(self) -> None:
@@ -155,7 +277,8 @@ class LivenessChallengeEngine:
         self.blink_closed_frames = 0
         self._reset_calibration()
 
-    def compute_pose_metrics(self, face: np.ndarray) -> HeadPoseMetrics:
+    @staticmethod
+    def compute_pose_metrics(face: np.ndarray) -> HeadPoseMetrics:
         """
         Extracts 5 landmarks from YuNet, decouples head roll, and computes
         scale-invariant yaw, pitch, and eye openness ratios.
@@ -207,11 +330,11 @@ class LivenessChallengeEngine:
         # Normalized Yaw: displacement of nose from eye center normalized by eye distance
         yaw_ratio = float((r_nose[0] - r_eyes_mid[0]) / eye_dist)
 
-        # Normalized Pitch: blend of nose/face_height and nose/eye_dist
-        # Combining with eye_dist prevents facial foreshortening from masking gentle tilts!
+        # Normalized Pitch: favor pitch_face (nose/face_height) because vertical face
+        # foreshortening on pitch-down amplifies internal nose displacement cleanly.
         pitch_face = float((r_nose[1] - r_eyes_mid[1]) / face_height)
         pitch_eye = float((r_nose[1] - r_eyes_mid[1]) / eye_dist)
-        pitch_ratio = 0.5 * pitch_face + 0.5 * pitch_eye
+        pitch_ratio = 0.70 * pitch_face + 0.30 * pitch_eye
 
         # Fallback landmark metric when image frame is omitted (unit tests)
         eye_open_ratio = pitch_face
@@ -223,6 +346,8 @@ class LivenessChallengeEngine:
             eye_dist=eye_dist,
             face_height=face_height,
             eye_open_ratio=eye_open_ratio,
+            pitch_face=pitch_face,
+            pitch_eye=pitch_eye,
         )
 
     @staticmethod
@@ -277,10 +402,14 @@ class LivenessChallengeEngine:
         if self._smoothed_yaw is None:
             self._smoothed_yaw = metrics.yaw_ratio
             self._smoothed_pitch = metrics.pitch_ratio
+            self._smoothed_pitch_face = metrics.pitch_face
+            self._smoothed_pitch_eye = metrics.pitch_eye
             self._smoothed_roll = metrics.roll_deg
         else:
             self._smoothed_yaw = self.EMA_ALPHA * metrics.yaw_ratio + (1.0 - self.EMA_ALPHA) * self._smoothed_yaw
             self._smoothed_pitch = self.EMA_ALPHA * metrics.pitch_ratio + (1.0 - self.EMA_ALPHA) * self._smoothed_pitch
+            self._smoothed_pitch_face = self.EMA_ALPHA * metrics.pitch_face + (1.0 - self.EMA_ALPHA) * self._smoothed_pitch_face
+            self._smoothed_pitch_eye = self.EMA_ALPHA * metrics.pitch_eye + (1.0 - self.EMA_ALPHA) * self._smoothed_pitch_eye
             self._smoothed_roll = self.EMA_ALPHA * metrics.roll_deg + (1.0 - self.EMA_ALPHA) * self._smoothed_roll
 
         return self._smoothed_yaw, self._smoothed_pitch, self._smoothed_roll
@@ -351,8 +480,12 @@ class LivenessChallengeEngine:
 
         # Baseline Calibration phase
         if self.state == ChallengeState.INITIALIZING:
-            # Check upright face pose for calibration
-            if abs(s_roll) <= 22.0:
+            # Ensure face is upright AND looking straight before calibrating neutral baseline
+            if (
+                abs(s_roll) <= StraightGazeChecker.MAX_ROLL_DEG
+                and abs(s_yaw) <= StraightGazeChecker.MAX_YAW_ABS
+                and StraightGazeChecker.MIN_PITCH_RATIO <= s_pitch <= StraightGazeChecker.MAX_PITCH_RATIO
+            ):
                 self._calibration_samples.append(metrics)
                 self.calibration_count += 1
                 if frame is not None and self.current_challenge == ChallengeType.BLINK:
@@ -364,6 +497,8 @@ class LivenessChallengeEngine:
             if self.calibration_count >= self.MAX_CALIBRATION_FRAMES:
                 self.baseline_yaw = float(np.mean([m.yaw_ratio for m in self._calibration_samples]))
                 self.baseline_pitch = float(np.mean([m.pitch_ratio for m in self._calibration_samples]))
+                self.baseline_pitch_face = float(np.mean([m.pitch_face for m in self._calibration_samples]))
+                self.baseline_pitch_eye = float(np.mean([m.pitch_eye for m in self._calibration_samples]))
                 self.baseline_eye_dist = float(np.mean([m.eye_dist for m in self._calibration_samples]))
                 self.baseline_face_height = float(np.mean([m.face_height for m in self._calibration_samples]))
                 self.baseline_eye_open = float(np.mean([m.eye_open_ratio for m in self._calibration_samples]))
@@ -380,6 +515,8 @@ class LivenessChallengeEngine:
         # Calculate relative deltas against calibrated baseline
         delta_yaw = s_yaw - self.baseline_yaw
         delta_pitch = s_pitch - self.baseline_pitch
+        delta_pitch_face = (self._smoothed_pitch_face or s_pitch) - self.baseline_pitch_face
+        delta_pitch_eye = (self._smoothed_pitch_eye or s_pitch) - self.baseline_pitch_eye
         self.last_deltas = (delta_yaw, delta_pitch)
 
         telemetry["delta_yaw"] = delta_yaw
@@ -400,13 +537,19 @@ class LivenessChallengeEngine:
                 action_matched = True
 
         elif self.current_challenge == ChallengeType.TILT_UP:
-            # User tilts head up -> nose moves up towards eyes (delta_pitch < 0)
-            if delta_pitch <= self.PITCH_TILT_UP_THRESHOLD:
+            # User tilts head up -> eye-normalized pitch drops sharply even as face_height foreshortens
+            if (
+                delta_pitch <= self.PITCH_TILT_UP_THRESHOLD
+                or delta_pitch_eye <= self.PITCH_TILT_UP_THRESHOLD
+            ):
                 action_matched = True
 
         elif self.current_challenge == ChallengeType.TILT_DOWN:
-            # User tilts head down -> nose moves down towards mouth (delta_pitch > 0)
-            if delta_pitch >= self.PITCH_TILT_DOWN_THRESHOLD:
+            # User tilts head down -> face_height foreshortens and amplifies pitch_face cleanly
+            if (
+                delta_pitch >= self.PITCH_TILT_DOWN_THRESHOLD
+                or delta_pitch_face >= self.PITCH_TILT_DOWN_THRESHOLD
+            ):
                 action_matched = True
 
         elif self.current_challenge == ChallengeType.LOOK_STRAIGHT:
