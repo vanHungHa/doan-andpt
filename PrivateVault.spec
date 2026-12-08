@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_dynamic_libs
 
 block_cipher = None
 
@@ -13,10 +13,17 @@ datas = [
     ('assets/chevron_dark.svg', 'assets'),
     ('assets/chevron_light.svg', 'assets'),
 ]
+datas += collect_data_files('onnxruntime')
+
+binaries = []
+binaries += collect_dynamic_libs('onnxruntime')
 
 hiddenimports = [
     'sqlcipher3',
+    'sqlcipher3.dbapi2',
     'win32crypt',
+    'win32api',
+    'pywintypes',
     'cryptography',
     'cryptography.hazmat.primitives.ciphers.aead',
     'cryptography.hazmat.primitives.keywrap',
@@ -24,6 +31,10 @@ hiddenimports = [
     'PIL',
     'cv2',
     'numpy',
+    'onnxruntime',
+    'onnxruntime.capi._pybind_state',
+    'onnxruntime.capi.onnxruntime_pybind11_state',
+    'PySide6.QtSvg',
     'PySide6.QtMultimedia',
     'PySide6.QtMultimediaWidgets',
 ]
@@ -31,7 +42,7 @@ hiddenimports = [
 a = Analysis(
     ['main.py'],
     pathex=['.'],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],

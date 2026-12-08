@@ -17,8 +17,15 @@ from ui.app_window import MainWindow, UserActivityFilter
 from ui.icon_helper import get_app_icon, get_smooth_app_font
 
 
+def _get_app_base_dir() -> str:
+    """Returns directory containing the executable when frozen, or script root otherwise."""
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
 def parse_args():
-    default_data_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vault_data")
+    default_data_dir = os.path.join(_get_app_base_dir(), "vault_data")
     parser = argparse.ArgumentParser(description="Private Media Vault with Face Authentication")
     parser.add_argument(
         "--data-dir",

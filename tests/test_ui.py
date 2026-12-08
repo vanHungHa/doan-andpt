@@ -801,6 +801,19 @@ def test_camera_workers_stage_transition_delays_and_auth_screen_verify_cancel(qa
         screen.stop_camera(wait_forever=True)
 
 
+def test_main_frozen_base_dir_resolves_executable_dir(monkeypatch):
+    """Verifies main._get_app_base_dir() uses sys.executable directory when frozen."""
+    import main as app_main
+
+    assert app_main._get_app_base_dir() == os.path.dirname(os.path.abspath(app_main.__file__))
+
+    fake_exe = r"C:\Apps\PrivateVault\PrivateVault.exe"
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", fake_exe)
+    assert app_main._get_app_base_dir() == os.path.dirname(os.path.abspath(fake_exe))
+
+
+
 
 
 
